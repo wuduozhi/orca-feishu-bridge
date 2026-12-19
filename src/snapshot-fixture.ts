@@ -29,9 +29,8 @@ export interface SnapshotOptions {
 
 export const FIXTURE_NOW = 1_797_687_000_000 // 2026-12-19 21:30:00 +08:00
 
-/** 1x1 transparent PNG used only by fixtures/check scenarios to exercise inline image rendering. */
-export const FIXTURE_TINY_PNG =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII='
+/** Plugin-relative thumbnail path used only by fixtures/check scenarios to exercise Image rendering. */
+export const FIXTURE_IMAGE_SRC = '.git/chat-images/0000000000000000000000000000000000000000.jpg'
 
 const DEFAULT_CHAT_MESSAGES = [
   {
@@ -72,7 +71,7 @@ const DEFAULT_CHAT_MESSAGES = [
       {
         messageId: 'om_chat_004',
         fileKey: 'img_v3_fixture_available',
-        dataUri: FIXTURE_TINY_PNG,
+        src: FIXTURE_IMAGE_SRC,
         note: null
       }
     ]
@@ -88,7 +87,7 @@ const DEFAULT_CHAT_MESSAGES = [
       {
         messageId: 'om_chat_005',
         fileKey: 'img_v3_fixture_unavailable',
-        dataUri: null,
+        src: null,
         note: '下载失败'
       }
     ]
@@ -160,9 +159,9 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
       size: 96,
       mtimeMs: now - 1000,
       tail: [
-        '2026-12-19 20:57:02 sticky topic for om_abc: alpha',
+        '2026-12-19 20:57:07 triggering run for 1 message(s): om_abc',
         '2026-12-19 20:57:02 queued om_abc',
-        '2026-12-19 20:57:07 triggering run for 1 message(s): om_abc'
+        '2026-12-19 20:57:02 sticky topic for om_abc: alpha'
       ].join('\n'),
       error: null
     },

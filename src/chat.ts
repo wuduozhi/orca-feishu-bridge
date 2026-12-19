@@ -2,8 +2,10 @@
 // same `lark-cli` binary the Python bridge uses; the panel itself never makes network calls.
 // Error messages are deliberately generic so message bodies or credentials never reach logs.
 import { execFile } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { BridgeChatImage, BridgeChatKind, BridgeChatMessage, BridgeChatView } from './protocol'
 import type { BridgeSettings } from './settings'
 
@@ -15,20 +17,27 @@ export const LARK_CLI_MAX_BUFFER = 2 * 1024 * 1024
 /** How often the worker refreshes chat history while it is alive. */
 export const CHAT_REFRESH_MS = 10_000
 
-/** Image thumbnails shown per snapshot (newest first) and per message. */
+/** Thumbnails shown per snapshot (newest first) and per message. */
 export const CHAT_MAX_IMAGES = 6
 export const CHAT_MAX_IMAGES_PER_MESSAGE = 4
 export const CHAT_IMAGE_MAX_EDGE = 480
-/** Raw JPEG cap per thumbnail. Keeps each data URI under Markdown's 64 KiB prop limit. */
-export const CHAT_IMAGE_MAX_BYTES = 44_000
-export const CHAT_IMAGE_DATA_URI_MAX_CHARS = 60_000
-/** Total base64 data URI budget across all images in one snapshot (panel posts use <= 256 KiB). */
-export const CHAT_IMAGE_TOTAL_DATA_CHARS = 140_000
+/** Raw JPEG cap per thumbnail; well below Orca's 8 MiB panel image limit. */
+export const CHAT_IMAGE_MAX_BYTES = 512 * 1024
+export const CHAT_IMAGE_KEEP_RECENT = 30
 export const CHAT_IMAGE_TIMEOUT_MS = 10_000
 export const CHAT_IMAGE_SIPS_TIMEOUT_MS = 5_000
 export const CHAT_IMAGE_RETRY_MS = 60_000
 export const CHAT_IMAGE_CACHE_MAX = 64
 export const CHAT_IMAGE_CONCURRENCY = 3
+/**
+ * Orca hashes every file in an installed plugin folder (only a root `.git` entry is skipped) to
+ * verify integrity before opening a panel or spawning the worker, so runtime thumbnails live under
+ * `.git/chat-images` there. Dev checkouts get `.orca/chat-images` so their real `.git` is untouched;
+ * both folders are skipped by the dev tree hash/watcher.
+ */
+export const CHAT_IMAGE_INSTALLED_REL_DIR = '.git/chat-images'
+export const CHAT_IMAGE_DEV_REL_DIR = '.orca/chat-images'
+const CHAT_IMAGE_FILE_PATTERN = /^[0-9a-f]{40}\.jpg$/
 /**
  * lark-cli only writes to cwd, /tmp or ~/files. On macOS os.tmpdir() is /var/folders/... which is
  * not on that allowlist, so use /tmp directly (it is the platform temp dir on macOS and Linux).
@@ -237,7 +246,7 @@ function hasReplyMarker(raw: Record<string, unknown>): boolean {
 }
 
 function placeholderImage(messageId: string, fileKey: string): BridgeChatImage {
-  return { messageId, fileKey, dataUri: null, note: null }
+  return { messageId, fileKey, src: null, note: null }
 }
 
 /**
@@ -332,11 +341,12 @@ export async function fetchChatView(
 }
 
 // ---------------------------------------------------------------------------
-// Image thumbnails (download via lark-cli, shrink with sips, cache in memory)
+// Image thumbnails (download via lark-cli, shrink with sips, write under the plugin root, cache in memory)
 
 export interface CachedChatImage {
-  dataUri: string | null
-  /** Raw JPEG bytes when dataUri is present. */
+  /** Plugin-relative JPEG path such as `.git/chat-images/<sha1>.jpg`, or null on failure. */
+  src: string | null
+  /** Raw JPEG bytes when src is present. */
   bytes: number
   note: string | null
   fetchedAt: number
@@ -350,6 +360,71 @@ export function createChatImageCache(): ChatImageCache {
 
 export function chatImageCacheKey(messageId: string, fileKey: string): string {
   return `${messageId}:${fileKey}`
+}
+
+/** Stable, path-safe thumbnail name derived from the message id and file key. */
+export function chatImageFileName(messageId: string, fileKey: string): string {
+  return `${createHash('sha1').update(`${messageId}:${fileKey}`).digest('hex')}.jpg`
+}
+
+export interface ChatImageLocation {
+  /** Absolute directory where thumbnails are written. */
+  dir: string
+  /** Plugin-relative POSIX prefix used in `src` (no trailing slash). */
+  relDir: string
+  /** Plugin root the directory must stay inside; absent for injected test roots. */
+  root?: string
+}
+
+/** The installed plugin folder; the worker runs from `<root>/src/worker.ts` (or `<root>/src/chat.ts`). */
+export function pluginRootDir(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+}
+
+/** A real checkout has `.git` as a file (worktree/submodule) or a directory containing HEAD. */
+async function hasGitMetadata(root: string): Promise<boolean> {
+  const gitPath = path.join(root, '.git')
+  const info = await fs.lstat(gitPath).catch(() => null)
+  if (!info) return false
+  if (!info.isDirectory()) return true
+  const head = await fs.stat(path.join(gitPath, 'HEAD')).catch(() => null)
+  return Boolean(head && head.isFile())
+}
+
+/** Installed roots keep runtime thumbnails under `.git/chat-images` because hashPluginTree skips
+ *  a root `.git` entry; dev checkouts use `.orca/chat-images` so their real `.git` is untouched. */
+export async function chatImageLocationForRoot(root: string): Promise<ChatImageLocation> {
+  const resolved = path.resolve(root)
+  if (await hasGitMetadata(resolved)) {
+    return {
+      dir: path.join(resolved, '.orca', 'chat-images'),
+      relDir: CHAT_IMAGE_DEV_REL_DIR,
+      root: resolved
+    }
+  }
+  return {
+    dir: path.join(resolved, '.git', 'chat-images'),
+    relDir: CHAT_IMAGE_INSTALLED_REL_DIR,
+    root: resolved
+  }
+}
+
+let chatImageLocationOverride: ChatImageLocation | null = null
+
+/** Test-only override so worker tests never write into the plugin folder. */
+export function setChatImageLocationForTest(location: ChatImageLocation | null): void {
+  chatImageLocationOverride = location
+}
+
+async function resolveChatImageLocation(deps: ChatImageDeps): Promise<ChatImageLocation> {
+  if (deps.imagesDir) {
+    return {
+      dir: path.resolve(deps.imagesDir),
+      relDir: deps.imagesRelDir ?? CHAT_IMAGE_INSTALLED_REL_DIR
+    }
+  }
+  if (chatImageLocationOverride) return chatImageLocationOverride
+  return chatImageLocationForRoot(pluginRootDir())
 }
 
 export function resourceDownloadArgs(messageId: string, fileKey: string, outputPath: string): string[] {
@@ -373,9 +448,72 @@ export interface ChatImageDeps {
   run?: LarkCliRunner
   runSips?: CommandRunner
   tmpRoot?: string
+  /** Test override: directory thumbnails are written to instead of the plugin root. */
+  imagesDir?: string
+  /** Test override: plugin-relative `src` prefix for `imagesDir`. */
+  imagesRelDir?: string
   now?: () => number
   /** Test hook: replace the whole download+thumbnail step. */
   loadImage?: (settings: BridgeSettings, messageId: string, fileKey: string) => Promise<CachedChatImage>
+}
+
+/** Atomically writes one thumbnail inside `location.dir`, refusing anything outside it. */
+export async function writeChatImageFile(
+  location: ChatImageLocation,
+  fileName: string,
+  bytes: Uint8Array
+): Promise<void> {
+  if (!CHAT_IMAGE_FILE_PATTERN.test(fileName)) throw new ChatError('图片文件名无效')
+  const dir = path.resolve(location.dir)
+  await fs.mkdir(dir, { recursive: true })
+  const dirReal = await fs.realpath(dir)
+  if (location.root) {
+    const rootReal = await fs.realpath(path.resolve(location.root))
+    const rel = path.relative(rootReal, dirReal)
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new ChatError('图片目录越界')
+    }
+  }
+  const target = path.join(dirReal, fileName)
+  if (path.dirname(target) !== dirReal) throw new ChatError('图片路径无效')
+  const tmp = path.join(dirReal, `.${fileName}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+  try {
+    await fs.writeFile(tmp, bytes, { mode: 0o600, flag: 'wx' })
+    await fs.rename(tmp, target)
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => {})
+    throw err
+  }
+}
+
+async function chatImageExists(dir: string, fileName: string): Promise<boolean> {
+  const info = await fs.stat(path.join(dir, fileName)).catch(() => null)
+  return Boolean(info && info.isFile())
+}
+
+/** Deletes old thumbnails, keeping `keepNames` (current snapshot) plus the newest `maxRecent`. */
+export async function pruneChatImages(
+  dir: string,
+  keepNames: ReadonlySet<string>,
+  maxRecent = CHAT_IMAGE_KEEP_RECENT
+): Promise<void> {
+  let names: string[]
+  try {
+    names = await fs.readdir(dir)
+  } catch {
+    return
+  }
+  const entries: Array<{ name: string; mtimeMs: number }> = []
+  for (const name of names) {
+    if (keepNames.has(name) || !CHAT_IMAGE_FILE_PATTERN.test(name)) continue
+    const info = await fs.stat(path.join(dir, name)).catch(() => null)
+    if (!info || !info.isFile()) continue
+    entries.push({ name, mtimeMs: info.mtimeMs })
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+  for (const entry of entries.slice(Math.max(0, maxRecent))) {
+    await fs.rm(path.join(dir, entry.name), { force: true }).catch(() => {})
+  }
 }
 
 function parseDownloadOutput(stdout: string, fallbackPath: string): string {
@@ -403,13 +541,14 @@ async function loadChatImage(
   settings: BridgeSettings,
   messageId: string,
   fileKey: string,
+  location: ChatImageLocation,
   deps: ChatImageDeps
 ): Promise<CachedChatImage> {
   const now = deps.now ?? (() => Date.now())
   const run = deps.run ?? runLarkCli
   const runSips = deps.runSips ?? runCommand
   const tmpRoot = deps.tmpRoot ?? CHAT_IMAGE_TMP_ROOT
-  const failure = (note: string): CachedChatImage => ({ dataUri: null, bytes: 0, note, fetchedAt: now() })
+  const failure = (note: string): CachedChatImage => ({ src: null, bytes: 0, note, fetchedAt: now() })
   let dir = ''
   try {
     await fs.mkdir(tmpRoot, { recursive: true })
@@ -453,9 +592,14 @@ async function loadChatImage(
       if (!thumbStats || !thumbStats.isFile()) return failure('缩略图生成失败')
       if (thumbStats.size > CHAT_IMAGE_MAX_BYTES) continue
       const bytes = await fs.readFile(thumbPath)
-      const dataUri = `data:image/jpeg;base64,${bytes.toString('base64')}`
-      if (dataUri.length > CHAT_IMAGE_DATA_URI_MAX_CHARS) continue
-      return { dataUri, bytes: thumbStats.size, note: null, fetchedAt: now() }
+      if (bytes.byteLength > CHAT_IMAGE_MAX_BYTES) continue
+      const fileName = chatImageFileName(messageId, fileKey)
+      try {
+        await writeChatImageFile(location, fileName, bytes)
+      } catch {
+        return failure('保存失败')
+      }
+      return { src: `${location.relDir}/${fileName}`, bytes: bytes.byteLength, note: null, fetchedAt: now() }
     }
     return failure('图片过大')
   } catch (err) {
@@ -498,9 +642,9 @@ function evictImageCache(cache: ChatImageCache): void {
 }
 
 /**
- * Fill image placeholders with cached/new thumbnails. Newest images win the per-snapshot count
- * and data-URI budget; older or oversized ones keep `dataUri: null` (plus a short note) so the
- * panel can show a `[图片]` fallback. Never downloads more than CHAT_MAX_IMAGES per refresh.
+ * Fill image placeholders with cached/new thumbnails. The newest CHAT_MAX_IMAGES images are
+ * considered; failures keep `src: null` (plus a short note) so the panel can show a `[图片：…]`
+ * fallback. Files missing from disk (e.g. after a reinstall) are regenerated; old files are pruned.
  */
 export async function resolveChatImages(
   settings: BridgeSettings,
@@ -509,9 +653,11 @@ export async function resolveChatImages(
   deps: ChatImageDeps = {}
 ): Promise<BridgeChatMessage[]> {
   const now = deps.now ?? (() => Date.now())
+  const location = await resolveChatImageLocation(deps)
   const loadImage =
     deps.loadImage ??
-    ((s: BridgeSettings, messageId: string, fileKey: string) => loadChatImage(s, messageId, fileKey, deps))
+    ((s: BridgeSettings, messageId: string, fileKey: string) =>
+      loadChatImage(s, messageId, fileKey, location, deps))
 
   const newestFirst: Array<{ messageId: string; fileKey: string; key: string }> = []
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -533,8 +679,14 @@ export async function resolveChatImages(
       stale.push(ref)
       continue
     }
-    if (cached.dataUri !== null) {
-      cache.set(ref.key, { ...cached, fetchedAt: now() })
+    if (cached.src !== null) {
+      const fileName = chatImageFileName(ref.messageId, ref.fileKey)
+      if (cached.src === `${location.relDir}/${fileName}` && (await chatImageExists(location.dir, fileName))) {
+        cache.set(ref.key, { ...cached, fetchedAt: now() })
+        continue
+      }
+      // The plugin folder was updated/reinstalled or the file was pruned: regenerate it.
+      stale.push(ref)
       continue
     }
     if (now() - cached.fetchedAt >= CHAT_IMAGE_RETRY_MS) stale.push(ref)
@@ -549,29 +701,32 @@ export async function resolveChatImages(
   }
   evictImageCache(cache)
 
-  // Choose which thumbnails fit in this snapshot; newest first gets priority.
   const selected = new Set<string>()
-  let totalChars = 0
   for (const ref of considered) {
     const cached = cache.get(ref.key)
-    if (!cached || !cached.dataUri) continue
-    if (totalChars + cached.dataUri.length > CHAT_IMAGE_TOTAL_DATA_CHARS) continue
-    selected.add(ref.key)
-    totalChars += cached.dataUri.length
+    if (cached && cached.src !== null) selected.add(ref.key)
   }
 
-  return messages.map((message) => ({
+  const resolved = messages.map((message) => ({
     ...message,
     images: message.images.map((image) => {
       const key = chatImageCacheKey(image.messageId, image.fileKey)
       const cached = cache.get(key)
-      if (selected.has(key) && cached?.dataUri) {
-        return { ...image, dataUri: cached.dataUri, note: null }
+      if (selected.has(key) && cached && cached.src !== null) {
+        return { ...image, src: cached.src, note: null }
       }
-      if (!consideredKeys.has(key)) return { ...image, dataUri: null, note: null }
-      if (!cached) return { ...image, dataUri: null, note: null }
-      if (!cached.dataUri) return { ...image, dataUri: null, note: cached.note }
-      return { ...image, dataUri: null, note: '图片未显示（总大小超限）' }
+      if (!consideredKeys.has(key)) return { ...image, src: null, note: null }
+      if (!cached) return { ...image, src: null, note: null }
+      return { ...image, src: null, note: cached.note }
     })
   }))
+
+  const keepNames = new Set<string>()
+  for (const message of resolved) {
+    for (const image of message.images) {
+      if (image.src) keepNames.add(path.posix.basename(image.src))
+    }
+  }
+  await pruneChatImages(location.dir, keepNames)
+  return resolved
 }

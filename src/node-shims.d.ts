@@ -18,12 +18,32 @@ declare const process: {
   readonly env: Record<string, string | undefined>
   getuid?: () => number
   kill(pid: number, signal?: string): boolean
+  on(event: string, listener: (...args: any[]) => void): unknown
 }
 
 declare module 'node:path' {
   export function join(...parts: string[]): string
+  export function resolve(...parts: string[]): string
   export function dirname(p: string): string
   export function basename(p: string): string
+  export function relative(from: string, to: string): string
+  export function isAbsolute(p: string): boolean
+  export const posix: {
+    basename(p: string): string
+  }
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: string): string
+}
+
+declare module 'node:crypto' {
+  export interface Hash {
+    update(data: string): Hash
+    digest(encoding: string): string
+  }
+  export function createHash(algorithm: string): Hash
+  export function randomBytes(size: number): Buffer
 }
 
 declare module 'node:os' {
@@ -47,21 +67,33 @@ declare module 'node:fs' {
     ): Promise<{ bytesRead: number; buffer: Uint8Array }>
     close(): Promise<void>
   }
+  export interface WriteOptions {
+    encoding?: string
+    mode?: number
+    flag?: string
+  }
   export const promises: {
     stat(path: string): Promise<Stats>
+    lstat(path: string): Promise<Stats & { isSymbolicLink(): boolean }>
+    realpath(path: string): Promise<string>
     open(path: string, flags: string): Promise<FileHandle>
     readFile(path: string, encoding: 'utf8'): Promise<string>
     readFile(path: string): Promise<Buffer>
     readdir(path: string): Promise<string[]>
-    writeFile(path: string, data: string | Uint8Array, encoding?: string): Promise<void>
+    writeFile(path: string, data: string | Uint8Array, options?: string | WriteOptions): Promise<void>
     appendFile(path: string, data: string, encoding?: string): Promise<void>
     mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
     mkdtemp(prefix: string): Promise<string>
     rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+    rename(oldPath: string, newPath: string): Promise<void>
+    utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
+    symlink(target: string, path: string): Promise<void>
     chmod(path: string, mode: number): Promise<void>
   }
   export function openSync(path: string, flags: string): number
   export function closeSync(fd: number): void
+  export function mkdtempSync(prefix: string): string
+  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
 }
 
 declare module 'node:child_process' {

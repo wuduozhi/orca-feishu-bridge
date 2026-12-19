@@ -80,7 +80,8 @@ export async function readLogTail(
       exists: true,
       size,
       mtimeMs: st.mtimeMs,
-      tail: lines.slice(-maxLines).join('\n'),
+      // Newest line first, matching the panel's log section (header summary unchanged).
+      tail: lines.slice(-maxLines).reverse().join('\n'),
       error: null
     }
   } catch (err) {

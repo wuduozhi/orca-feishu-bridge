@@ -53,7 +53,11 @@ test('renders collapsible sections with one-line summaries and folds the log tai
   // Clicking a header toggles the section (Collapsible is keyboard-accessible via its button).
   await view.toggle({ type: 'Collapsible', label: '桥日志尾部' })
   assert.equal(collapsibleOpen(view, '桥日志尾部'), true)
-  assert.ok(dump(view).includes('queued om_abc'))
+  const logTree = dump(view)
+  assert.ok(logTree.includes('queued om_abc'))
+  // Newest log line is shown first (top), oldest last.
+  assert.ok(logTree.indexOf('triggering run for 1 message(s)') < logTree.indexOf('queued om_abc'))
+  assert.ok(logTree.indexOf('queued om_abc') < logTree.indexOf('sticky topic for om_abc'))
   await view.toggle({ type: 'Collapsible', label: '补漏线程状态 (feishu-bridge-sweep.json)' })
   assert.equal(collapsibleOpen(view, '补漏线程状态 (feishu-bridge-sweep.json)'), true)
   assert.ok(dump(view).includes('状态文件'))
@@ -302,7 +306,7 @@ test('chat section shows a loading line before the first fetch and folds on togg
 })
 
 
-test('renders chat image thumbnails, fallbacks and text alongside images', async () => {
+test('renders chat image thumbnails as plugin-relative Images, fallbacks and text alongside images', async () => {
   const host = mockHost({
     requests: {
       'bridge.status': () => makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
@@ -310,8 +314,14 @@ test('renders chat image thumbnails, fallbacks and text alongside images', async
   })
   const view = await mount(panel, { host })
   const tree = dump(view)
-  assert.ok(tree.includes('"type":"Markdown"'))
-  assert.ok(tree.includes('data:image/png;base64,'))
+  assert.ok(tree.includes('"type":"Image"'))
+  assert.ok(tree.includes('".git/chat-images/0000000000000000000000000000000000000000.jpg"'))
+  assert.ok(tree.includes('"alt":"图片"'))
+  assert.ok(tree.includes('"size":"md"'))
+  assert.ok(tree.includes('"fit":"contain"'))
+  assert.ok(tree.includes('"rounded":true'))
+  assert.ok(!tree.includes('"type":"Markdown"'))
+  assert.ok(!tree.includes('data:image'))
   assert.ok(tree.includes('[图片：下载失败]'))
   assert.ok(tree.includes('帮我看看今天飞书桥有没有漏消息'))
   assert.deepEqual(view.errors, [])
@@ -337,7 +347,7 @@ test('renders chat image thumbnails, fallbacks and text alongside images', async
                   {
                     messageId: 'om_mixed',
                     fileKey: 'img_v3_mixed_123456',
-                    dataUri: 'data:image/png;base64,AAAA',
+                    src: '.orca/chat-images/1111111111111111111111111111111111111111.jpg',
                     note: null
                   }
                 ]
@@ -350,7 +360,8 @@ test('renders chat image thumbnails, fallbacks and text alongside images', async
   const view2 = await mount(panel, { host: host2 })
   const mixed = dump(view2)
   assert.ok(mixed.includes('这个图片展示不了也'))
-  assert.ok(mixed.includes('data:image/png;base64,AAAA'))
+  assert.ok(mixed.includes('.orca/chat-images/1111111111111111111111111111111111111111.jpg'))
+  assert.ok(mixed.includes('"type":"Image"'))
   assert.deepEqual(view2.errors, [])
   await view2.unmount()
 })

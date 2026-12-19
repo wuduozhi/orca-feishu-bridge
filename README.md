@@ -127,7 +127,8 @@ Orca 插件 worker (Node, trusted-worker)
   │    lark-cli im +chat-messages-list --as bot --chat-id <ownerChatId>
   │      --order desc --page-size 30 --no-reactions（10s 超时；失败保留旧数据并显示错误）
   │    对最近最多 6 张图片用 lark-cli ... +messages-resources-download 下载到 /tmp 临时目录，
-  │    sips 缩放为 ≤480px JPEG 缩略图，内存缓存，清理临时文件
+  │    sips 缩放为 ≤480px JPEG 缩略图，写入插件根目录的 chat-images（安装版 `.git/chat-images/`，
+  │    开发目录 `.orca/chat-images/`），快照中为插件相对路径，内存缓存，清理临时文件
   ├─ 面板请求：bridge.status（可传 { refreshChat: true } 立即拉取聊天）/ bridge.restart；
   │    worker 在状态、文件或聊天变化时 post bridge.changed
   ├─ 命令：feishu-bridge.restart / feishu-bridge.show-status
@@ -137,7 +138,7 @@ Orca 插件 worker (Node, trusted-worker)
 面板每个区块都是可点击折叠的 `Collapsible`（标题本身是原生按钮，带 `aria-expanded`，可 Tab 聚焦、Enter/空格展开/折叠；折叠状态保存在面板本次运行的 atom 中，重载后恢复默认），标题栏始终显示一行摘要：
 
 - **运行状态**（默认展开）：状态/PID/重启次数/上次退出/下次自动重启/launchd/外部进程/管理开关/解析后的设置与来源（botHome、脚本、ownerChatId、ownerOpenId、自动化 ID、HOME、PATH）；摘要如 `在线 · pid 12345 · 重启 0 次`。
-- **桥日志尾部**（默认折叠）：`feishu-bridge.log` 尾部（最多约 8 KiB / 60 行）；摘要如 `66.9 KiB · 更新于 22:33`。
+- **桥日志尾部**（默认折叠）：`feishu-bridge.log` 尾部（最多约 8 KiB / 60 行，新的在前、最新的在最上方）；摘要如 `66.9 KiB · 更新于 22:33`。
 - **补漏线程状态**（默认折叠）：`feishu-bridge-sweep.json` 摘要；摘要如 `正常 · last_check 4 秒前`。
 - **主题**（默认折叠）：`topics.json` 概况（总数/活跃/归档/updated_at + 最近活跃主题）；摘要如 `共 3 个 · 活跃 2 · 归档 1`。
 - **飞书聊天记录**（默认展开）：主人与机器人的私聊最近消息（只读，含图片缩略图）；摘要如 `30 条 · 更新于 21:29`。
@@ -155,9 +156,13 @@ Orca 插件 worker (Node, trusted-worker)
   - 对最近最多 6 张图片（每条消息最多 4 张），worker 执行
     `lark-cli im +messages-resources-download --as bot --message-id <mid> --file-key <key> --type image --output /tmp/orca-feishu-chat-XXXXXX/image.bin`（10s 超时；`lark-cli` 只允许写到 cwd、`/tmp`、`~/files`，macOS 的 `os.tmpdir()` 在 `/var/folders` 不在白名单，因此固定用 `/tmp` 下 `mkdtemp` 临时目录），再用 macOS 自带
     `sips -Z 480 -s format jpeg -s formatOptions 60 --out <thumb> <in>` 生成缩略图；超限时依次降低 JPEG 质量/边长，仍超限则跳过。
-  - 缩略图以 `data:image/jpeg;base64,...` 写入快照，单张上限约 44 KB（保证每个 data URI < 60,000 字符，低于 Orca `Markdown` 组件的 64 KiB 文档上限），整个快照 base64 总计 ≤ 140,000 字符（确保 `bridge.changed` 推送在 256 KiB 限制内）；超出预算的较旧图片回退为文字占位。
-  - **渲染**：Orca components 的 `Image` 组件只接受插件内的相对图片文件路径（schema 会拒绝 `data:` URI），因此缩略图改用 `Markdown` 组件内联 `![图片](data:image/jpeg;base64,...)`（Orca 的 markdown 渲染器允许 `data:image/(png|jpeg|gif|webp);base64,`）；无缩略图时显示 `[图片]` / `[图片：原因]`（如 `下载失败`、`图片过大`、`缩略图生成失败`）。
-  - 缩略图按 `messageId:fileKey` 缓存在 worker 内存，10s 列表刷新不会重复下载；失败缓存 60 秒后重试；临时目录每次下载后删除；图片字节/消息正文不写插件日志。
+  - **缩略图文件与路径**：worker 按 `path.resolve(dirname(fileURLToPath(import.meta.url)), '..')` 得到插件根目录（安装后在 `~/Library/Application Support/orca/plugins/local.feishu-bridge/<hash>/`，即 `src/worker.ts` 的上一级）。Orca 的 `Image` 只接受插件内相对路径（拒绝 `data:` URI），而且 Orca 会在打开面板和启动 worker 前对插件目录做内容哈希校验（`hashPluginTree` 只跳过根目录的 `.git`），所以：
+    - **安装版插件**（根目录没有真实 Git 元数据）：写到 `<pluginRoot>/.git/chat-images/<sha1(messageId:fileKey)>.jpg`，快照 `src` 为 `.git/chat-images/<sha1>.jpg`；根 `.git` 条目被内容哈希跳过，新增缩略图不会破坏插件完整性校验。
+    - **开发目录**（根目录的 `.git` 是文件，或是包含 `HEAD` 的目录）：写到 `<pluginRoot>/.orca/chat-images/<sha1>.jpg`，`src` 为 `.orca/chat-images/<sha1>.jpg`，避免动到仓库真正的 `.git`（`.orca/`、`.git/` 都在开发哈希/文件监听忽略列表里）。
+    - 写入前校验文件名（40 位十六进制 + `.jpg`）并用 `realpath` 确认目标目录仍在插件根目录内；`mkdir -p` 后先写同目录临时文件再 `rename` 原子替换；任何写入失败都回退为 `[图片：保存失败]` 文字占位。
+    - 每次快照后清理我们自己的 `chat-images` 目录：保留当前快照引用的文件 + 最近 30 个文件（按 mtime），更旧的删除；非本插件命名的文件不动。
+  - **渲染**：面板用 Orca components 的 `Image` 组件渲染每个有 `src` 的图片：`<Image src={src} alt="图片" size="md" fit="contain" rounded />`（宿主机从插件根目录读取 JPEG 并做文件头检查，单张上限 8 MiB，本插件缩略图原始大小上限 512 KiB）；无 `src` 时显示 `[图片]` / `[图片：原因]`（如 `下载失败`、`图片过大`、`缩略图生成失败`、`保存失败`）。
+  - 缩略图按 `messageId:fileKey` 缓存在 worker 内存，10s 列表刷新不会重复下载；缓存命中时会检查对应文件是否存在（更新/重装插件会换根目录或清空），缺失则重新生成；失败缓存 60 秒后重试；下载临时目录每次删除；图片字节/消息正文不写插件日志。
 - **刷新节奏**：worker 存活时每 10 秒刷新一次（`CHAT_REFRESH_MS`），也可点区块内「刷新聊天」立即刷新（`bridge.status` 传 `{ refreshChat: true }`）。
 - **失败容忍**：超时/退出码/JSON 无效/`ok=false` 等只在面板显示一行安全错误（如 `刷新聊天失败：lark-cli 超时（10 秒）`），保留上一次成功的消息、图片与 `fetchedAt`；错误文本不含 stdout/stderr、消息正文或凭据。
 - **样式**：时间 + 发送者 + 正文的聊天气泡式行；主人右对齐（muted 主题色）、机器人左对齐（accent 主题色 + 边框），仅使用主题变量，无硬编码颜色。
@@ -173,8 +178,8 @@ Orca 插件 worker (Node, trusted-worker)
 4. **有冲突时让出**：若 launchd 在插件子进程运行期间被重新加载，或出现其他桥进程，插件在下一轮检测（≤2s）停止**自己的**子进程，让位于外部桥。
 5. **绝不操作 launchd**：插件不调用 `launchctl bootstrap/bootout/kickstart`，也不停/重启 launchd 服务；切换和回滚由人执行。
 6. **干净退出**：`deactivate` 时对子进程所在进程组发 SIGTERM（500ms 后 SIGKILL），Python 桥和它启动的 `lark-cli event consume` 一起退出，避免残留消费者。
-7. **不写 bot home**：插件只读 `logs/feishu-bridge.log`、`logs/feishu-bridge-sweep.json`、`feishu/topics.json`、`feishu/bridge-config.json`；仅当 `manageBridge` 开启且无冲突时由子进程按原有逻辑写队列/日志，以及父进程把 Python 的 stdout/stderr 追加到原有的 `logs/feishu-bridge.{out,err}.log`。聊天图片只写 `/tmp/orca-feishu-chat-*` 并随即删除。
-8. **聊天记录只读且不落日志**：消息正文/图片字节仅存在 worker 内存快照并推给面板，不写磁盘、不写插件日志（日志只记录安全错误文本，如 `chat refresh failed: lark-cli 超时（10 秒）`）；面板不联网、不调用任何网络 API。能力只有 `settings:own` + `storage:own`（通过 Node 子进程调用 `lark-cli`/`orca`/`sips`，与 supervisor 一致）。
+7. **不写 bot home**：插件只读 `logs/feishu-bridge.log`、`logs/feishu-bridge-sweep.json`、`feishu/topics.json`、`feishu/bridge-config.json`；仅当 `manageBridge` 开启且无冲突时由子进程按原有逻辑写队列/日志，以及父进程把 Python 的 stdout/stderr 追加到原有的 `logs/feishu-bridge.{out,err}.log`。聊天缩略图只写入插件根目录内的 `.git/chat-images/`（安装版，被 Orca 内容哈希跳过）或 `.orca/chat-images/`（开发目录），下载临时目录 `/tmp/orca-feishu-chat-*` 随即删除。
+8. **聊天记录只读且不落日志**：消息正文仅存在 worker 内存快照并推给面板，不写插件日志（日志只记录安全错误文本，如 `chat refresh failed: lark-cli 超时（10 秒）`）；缩略图写入插件根目录的有界 `chat-images` 目录（仅当前快照与最近 30 个文件）；面板不联网、不调用任何网络 API。能力只有 `settings:own` + `storage:own`（通过 Node 子进程调用 `lark-cli`/`orca`/`sips`，与 supervisor 一致）。
 
 ## 开发与验证
 
@@ -184,16 +189,17 @@ cd /path/to/orca-feishu-bridge
 python3 -I -m py_compile bridge/feishu_bridge.py
 orca plugin types . --json      # 生成 .orca/types（已 gitignore）
 orca plugin validate . --json   # 应 ok: true，valid: true
-orca plugin test . --json       # node:test 套件（63 个用例）
+orca plugin test . --json       # node:test 套件（67 个用例）
 orca plugin check . --json      # 渲染 7 个面板场景 + 挂载 worker，应 exit 0、无 warnings
 orca plugin inspect . --json    # 看贡献项与所需权限（只读）
 npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_modules）
 ```
 
-2026-12-19（0.4.0）本机结果：`validate` ok（version 0.4.0）；`test` 63 passed / 0 failed（含设置解析/自动检测与缓存、真实 spawn、聊天归一化/失败保留、图片 key 提取/下载/缩略图/缓存/预算/失败占位）；`check` 7 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `botHomeMissing` / `chatError` / `loadError`）exit 0、无 issues/warnings；`tsc -p .` 通过。
+2026-12-19（0.5.0）本机结果：`validate` ok（version 0.5.0）；`test` 67 passed / 0 failed（含设置解析/自动检测与缓存、真实 spawn、聊天归一化/失败保留、图片 key 提取/下载/缩略图写入与 `src` 路径合法性/运行时目录选择/缺失文件重生成/原子写入与越界拒绝/保留策略/失败占位）；`check` 7 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `botHomeMissing` / `chatError` / `loadError`）exit 0、无 issues/warnings（场景中的 `Image` 显示占位图）；`tsc -p .` 通过。未执行 `dev load`/`install` 或 `orca plugin shot`（需要隐藏/最小化 Orca 窗口），因此真实面板里 JPEG 的显示由宿主 `plugins:panelImage` 逻辑保证：`isPluginDeclarativeImagePath`、`readContainedPluginArtifactBytes`、JPEG 文件头检查均接受上述路径与 sips 输出。
 
 ## 从旧版本升级 / 重新安装注意
 
+- 0.5.0 修复聊天图片只显示 alt 文字「图片」的问题：`Image`/`Markdown` 都不渲染 `data:` URI，改为把缩略图写成插件内 JPEG 文件（安装版 `.git/chat-images/`，开发目录 `.orca/chat-images/`）并用 `Image` 组件渲染；重新安装后旧根目录里的缩略图不会迁移，新 worker 会自动重新下载生成。
 - 0.4.0 把设置默认值改为通用空值并自动检测（0.2.0 起 `manageBridge` 默认为 `true`）。如果旧版本在 Orca Settings 里**显式保存过**某些个人值（如 `botHome`、`ownerChatId`、`launchdLabel`），新版本会继续沿用这些显式值；没有手动改过的项则走自动检测。
 - 0.4.0 给子进程新增 `FEISHU_OWNER_OPEN_ID`；旧版插件（如 0.3.0）只传 `FEISHU_OWNER_CHAT_ID` 等变量，所以升级桥脚本时请在 `<botHome>/feishu/bridge-config.json` 写入 `ownerOpenId`（可选 `ownerChatId`）作为回退。升级主机时建议先备份旧脚本（如 `scripts/feishu_bridge.py.bak-0.3.0`）再写入 `bridge/feishu_bridge.py`。
 - **审批指纹会变化**：版本、文件内容或权限变化后，从同目录重新安装/更新需要新的 `--approve <fingerprint>`（`orca plugin install` 会返回 `approval_required`）。不要猜指纹。
@@ -244,15 +250,15 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 - **审批**：`orca plugin install` / `dev load` 需要用户按 Orca 给出的指纹批准；代码、版本或权限变化会产生新指纹。仓库不含 `node_modules`，也不需要 `@types/node`。
 - **异常崩溃残留**：正常禁用/退出会 SIGTERM→SIGKILL 整个进程组；若 Orca 进程被 `SIGKILL`/崩溃，detached 的 Python 子进程可能残留。再次启用插件会因 `pgrep` 检测到外部桥进程而拒绝启动（不会双开），手动 `kill <pid>` 即可。
 - **状态栏「在线」判定**：仅表示插件子进程存活，或检测到 launchd/外部桥进程；不等于 `lark-cli` 长连接此刻一定健康（长连接会约每小时超时重连，由补漏线程兜底）。
-- **聊天/图片**：依赖 `lark-cli` 与网络；不可用时保留上次成功数据并显示安全错误。只拉最近 30 条、最多 6 张缩略图（单张 ≤480px、约 44 KB，整体 base64 ≤140,000 字符），不搜索/翻页/发送；非 macOS 无 `sips` 时图片仅显示 `[图片：缩略图不可用]`。折叠状态保存在面板本次运行内存中，重载恢复默认。
+- **聊天/图片**：依赖 `lark-cli`、`sips` 与网络；不可用时保留上次成功数据并显示安全错误。只拉最近 30 条、最多 6 张缩略图（单张 ≤480px、JPEG ≤512 KiB，写入插件根目录的 `chat-images` 目录并保留当前快照 + 最近 30 个文件），不搜索/翻页/发送；非 macOS 无 `sips` 时图片仅显示 `[图片：缩略图不可用]`。折叠状态保存在面板本次运行内存中，重载恢复默认。
 - **设置修改入口**：面板只读设置；只能在 Orca Settings → Plugins → 飞书桥 修改（修改后 worker 重新解析设置并 reconcile；`ownerChatId`/`homeDir`/`pathEnv` 变化会清空并重新拉取聊天与图片缓存）。
 
 ## 发布到 Orca 社区目录（尚未执行）
 
-本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.4.0）。正式发布还需人工执行：
+本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.5.0）。正式发布还需人工执行：
 
 1. 在 GitHub 创建**公开**仓库并推送本仓库（不要把 `<botHome>`、`bridge-config.json`、`.orca/`、日志或个人配置提交进去；`.gitignore` 已忽略 `.orca/` 与 `__pycache__/`）。
-2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.4.0`（或 `v<version>`，与 `orca-plugin.json` 一致）。
+2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.5.0`（或 `v<version>`，与 `orca-plugin.json` 一致）。
 3. 在仓库内运行 `orca plugin release-entry . --json`，验证并生成用于 `orca-catalog.json` 的 `releases` 条目（只读本地 Git，取的是已提交的 HEAD）。
 4. 向 Orca 社区 catalog 提交该 release 条目并等待审核；发布后用户可通过 `orca plugin install <publisher>.feishu-bridge` 安装（pluginKey 由 publisher 决定，本地文件夹安装仍是 `local.feishu-bridge`）。
 5. 发布说明里建议提醒：首次使用需准备 `lark-cli` 登录、Python 3、可选 `sips`、按 `templates/` 初始化 bot home 与自动化。

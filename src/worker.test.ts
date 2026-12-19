@@ -1,9 +1,21 @@
-import { promises as fs } from 'node:fs'
+import { promises as fs, mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { chatImageFileName, setChatImageLocationForTest } from './chat'
 import type { BridgeSnapshot, RestartResult } from './protocol'
 import * as main from './worker'
+
+// Keep every worker test away from the plugin folder's chat-images directory.
+const TEST_CHAT_IMAGES_DIR = mkdtempSync(path.join(os.tmpdir(), 'orca-feishu-worker-images-'))
+setChatImageLocationForTest({ dir: TEST_CHAT_IMAGES_DIR, relDir: '.git/chat-images' })
+process.on('exit', () => {
+  try {
+    rmSync(TEST_CHAT_IMAGES_DIR, { recursive: true, force: true })
+  } catch {
+    // best effort
+  }
+})
 
 const CAPS = ['settings:own', 'storage:own'] as const
 const COMMANDS = ['feishu-bridge.restart', 'feishu-bridge.show-status'] as const
@@ -97,6 +109,7 @@ test('explicit manageBridge=false reports a disabled snapshot and refuses restar
     assert.equal(snapshot.externalPid, null)
     assert.equal(snapshot.log.exists, true)
     assert.ok(snapshot.log.tail.includes('queued om_abc'))
+    assert.ok(snapshot.log.tail.startsWith('2026-12-19 20:05:00 queued om_abc'))
     assert.equal(snapshot.sweep.exists, true)
     assert.equal(snapshot.sweep.stale, false)
     assert.ok((snapshot.sweep.ageSeconds ?? 99) < 30)
@@ -563,11 +576,15 @@ test('downloads and thumbnails chat images, caches them and keeps fallbacks on f
     assert.equal(post.text, '这个图片展示不了也')
     assert.equal(post.images.length, 1)
     assert.equal(post.images[0].fileKey, 'img_v3_0218h_good_key_123456')
-    assert.ok(post.images[0].dataUri?.startsWith('data:image/jpeg;base64,'))
+    const imageName = chatImageFileName('om_post', 'img_v3_0218h_good_key_123456')
+    assert.equal(post.images[0].src, `.git/chat-images/${imageName}`)
     assert.equal(post.images[0].note, null)
+    const imageBytes = await fs.readFile(path.join(TEST_CHAT_IMAGES_DIR, imageName))
+    assert.equal(imageBytes[0], 0xff)
+    assert.equal(imageBytes[1], 0xd8)
     assert.equal(bad.text, '')
     assert.equal(bad.images.length, 1)
-    assert.equal(bad.images[0].dataUri, null)
+    assert.equal(bad.images[0].src, null)
     assert.equal(bad.images[0].note, '下载失败')
 
     const downloadArgs = (await fs.readFile(downloadArgsFile, 'utf8')).trim().split('\n')
@@ -585,6 +602,7 @@ test('downloads and thumbnails chat images, caches them and keeps fallbacks on f
     const logs = worker.logs.join('\n')
     assert.ok(!logs.includes('data:image'))
     assert.ok(!logs.includes('这个图片展示不了也'))
+    assert.ok(!logs.includes(imageName))
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

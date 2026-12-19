@@ -10,10 +10,10 @@ import {
   CodeView,
   Collapsible,
   Heading,
+  Image,
   KeyValue,
   List,
   ListItem,
-  Markdown,
   plugin,
   read,
   Row,
@@ -177,10 +177,16 @@ function ChatRow({ message }: { message: BridgeChatMessage }) {
           <Text size="sm">（空消息）</Text>
         ) : null}
         {message.images.map((image) =>
-          image.dataUri ? (
-            // The components Image only accepts plugin-relative files (no data URIs), while
-            // Markdown renders data:image/... inline via Orca's sanitized markdown renderer.
-            <Markdown key={`${image.messageId}:${image.fileKey}`} content={`![图片](${image.dataUri})`} />
+          image.src ? (
+            // Image loads plugin-relative files through Orca (data: URIs are rejected).
+            <Image
+              key={`${image.messageId}:${image.fileKey}`}
+              src={image.src}
+              alt="图片"
+              size="md"
+              fit="contain"
+              rounded
+            />
           ) : (
             <Text key={`${image.messageId}:${image.fileKey}`} muted size="xs">
               {image.note ? `[图片：${image.note}]` : '[图片]'}

@@ -3,12 +3,15 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
+  CHAT_IMAGE_DEV_REL_DIR,
+  CHAT_IMAGE_INSTALLED_REL_DIR,
   CHAT_IMAGE_MAX_BYTES,
-  CHAT_IMAGE_TOTAL_DATA_CHARS,
   CHAT_MAX_IMAGES,
   CHAT_MAX_MESSAGES,
   CHAT_TEXT_MAX_CHARS,
   ChatError,
+  chatImageFileName,
+  chatImageLocationForRoot,
   createChatImageCache,
   extractImageKeys,
   fetchChatView,
@@ -18,8 +21,11 @@ import {
   normalizeChatMessages,
   normalizeChatSender,
   parseChatMessagesResponse,
+  pruneChatImages,
   resolveChatImages,
-  runLarkCli
+  runLarkCli,
+  writeChatImageFile,
+  type CachedChatImage
 } from './chat'
 import type { BridgeChatMessage, BridgeChatView } from './protocol'
 import { DEFAULT_SETTINGS, type BridgeSettings } from './settings'
@@ -354,7 +360,7 @@ test('normalizes image messages and mixed post messages keeping text', () => {
   assert.equal(messages[0].text, '这个图片展示不了也')
   assert.equal(messages[0].images.length, 1)
   assert.equal(messages[0].images[0].fileKey, 'img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g')
-  assert.equal(messages[0].images[0].dataUri, null)
+  assert.equal(messages[0].images[0].src, null)
   assert.equal(messages[1].text, '')
   assert.equal(messages[1].images[0].fileKey, 'img_v3_0218h_6fed585d-3050-4a6d-8359-3c1e40cfb19g')
   assert.equal(messages[2].text, '')
@@ -373,87 +379,198 @@ function imageMessage(
     kind: 'other',
     text: '',
     isReply: false,
-    images: fileKeys.map((fileKey) => ({ messageId, fileKey, dataUri: null, note: null }))
+    images: fileKeys.map((fileKey) => ({ messageId, fileKey, src: null, note: null }))
   }
 }
 
-test('resolveChatImages caches thumbnails, respects count/byte budgets and retries failures', async () => {
-  const cache = createChatImageCache()
-  let now = 1000
-  let loads = 0
-  const deps = {
-    now: () => now,
-    loadImage: async (_settings: BridgeSettings, messageId: string, fileKey: string) => {
-      loads += 1
-      if (fileKey.includes('bad')) {
-        return { dataUri: null, bytes: 0, note: '下载失败', fetchedAt: now }
-      }
-      return { dataUri: `data:image/jpeg;base64,${fileKey}`, bytes: 10, note: null, fetchedAt: now }
+/** Mirrors Orca's isPluginDeclarativeImagePath (declarative/components panel Image `src` rule). */
+function isPluginDeclarativeImagePath(value: string): boolean {
+  return (
+    /\.(?:png|jpe?g|webp)$/i.test(value) &&
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value) &&
+    !/[\\\0?#]/.test(value) &&
+    value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  )
+}
+
+test('chatImageLocationForRoot uses .git/chat-images for installed roots and .orca/chat-images for dev checkouts', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-loc-'))
+  try {
+    const installed = await chatImageLocationForRoot(root)
+    assert.equal(installed.relDir, CHAT_IMAGE_INSTALLED_REL_DIR)
+    assert.equal(installed.dir, path.join(path.resolve(root), '.git', 'chat-images'))
+
+    // A `.git` directory we created for thumbnails has no HEAD: still an installed root.
+    await fs.mkdir(path.join(root, '.git'), { recursive: true })
+    assert.equal((await chatImageLocationForRoot(root)).relDir, CHAT_IMAGE_INSTALLED_REL_DIR)
+
+    // A real checkout has `.git/HEAD`.
+    await fs.writeFile(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+    const dev = await chatImageLocationForRoot(root)
+    assert.equal(dev.relDir, CHAT_IMAGE_DEV_REL_DIR)
+    assert.equal(dev.dir, path.join(path.resolve(root), '.orca', 'chat-images'))
+
+    // Worktrees/submodules have a `.git` file.
+    const worktree = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-loc-wt-'))
+    try {
+      await fs.writeFile(path.join(worktree, '.git'), 'gitdir: /elsewhere\n', 'utf8')
+      assert.equal((await chatImageLocationForRoot(worktree)).relDir, CHAT_IMAGE_DEV_REL_DIR)
+    } finally {
+      await fs.rm(worktree, { recursive: true, force: true })
     }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
   }
-  const okSettings = settings()
-  const first = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
-  assert.equal(first[0].images[0].dataUri, 'data:image/jpeg;base64,good_key_123456')
-  assert.equal(loads, 1)
-
-  // Cache hit: no new load, even for manual/periodic refreshes.
-  now = 2000
-  const second = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
-  assert.equal(second[0].images[0].dataUri, 'data:image/jpeg;base64,good_key_123456')
-  assert.equal(loads, 1)
-
-  // Failures are cached for CHAT_IMAGE_RETRY_MS and then retried.
-  const failed = await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
-  assert.equal(failed[0].images[0].dataUri, null)
-  assert.equal(failed[0].images[0].note, '下载失败')
-  assert.equal(loads, 2)
-  await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
-  assert.equal(loads, 2)
-  now += 61_000
-  await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
-  assert.equal(loads, 3)
-
-  // Only the newest CHAT_MAX_IMAGES images are considered.
-  const many: BridgeChatMessage[] = []
-  for (let i = 0; i < 8; i += 1) many.push(imageMessage(`om_many_${i}`, [`key_${i}_123456`], `2026-12-19 21:${10 + i}`))
-  loads = 0
-  const limited = await resolveChatImages(okSettings, many, createChatImageCache(), { ...deps, now: () => 10_000 })
-  assert.equal(loads, CHAT_MAX_IMAGES)
-  // Oldest two (om_many_0/1) weren't considered; newest six got thumbnails.
-  assert.equal(limited[0].images[0].dataUri, null)
-  assert.equal(limited[1].images[0].dataUri, null)
-  assert.ok(limited[7].images[0].dataUri?.startsWith('data:image/jpeg;base64,'))
-
-  // Total base64 budget: newest wins, earlier oversized entries fall back with a note.
-  const big = 'x'.repeat(Math.floor(CHAT_IMAGE_TOTAL_DATA_CHARS / 2) + 1000)
-  const budgetCache = createChatImageCache()
-  const budgetSettings = settings()
-  const budgetMessages = [
-    imageMessage('om_old', ['old_key_123456'], '2026-12-19 21:00'),
-    imageMessage('om_new', ['new_key_123456'], '2026-12-19 21:01')
-  ]
-  const budgeted = await resolveChatImages(budgetSettings, budgetMessages, budgetCache, {
-    now: () => 5000,
-    loadImage: async (_s, messageId, fileKey) => ({
-      dataUri: `data:image/jpeg;base64,${messageId === 'om_new' ? big : big}`,
-      bytes: big.length,
-      note: null,
-      fetchedAt: 5000
-    })
-  })
-  assert.equal(budgeted[0].images[0].dataUri, null)
-  assert.ok(budgeted[0].images[0].note?.includes('总大小超限'))
-  assert.ok(budgeted[1].images[0].dataUri)
 })
 
-test('loadChatImage downloads to /tmp, runs sips, returns a data URI and removes temp files', async () => {
+test('resolveChatImages caches thumbnails, regenerates missing files, respects the count limit and retries failures', async () => {
+  const imagesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-cache-'))
+  try {
+    const cache = createChatImageCache()
+    let now = 1000
+    let loads = 0
+    const deps = {
+      imagesDir,
+      now: () => now,
+      loadImage: async (_settings: BridgeSettings, messageId: string, fileKey: string): Promise<CachedChatImage> => {
+        loads += 1
+        if (fileKey.includes('bad')) {
+          return { src: null, bytes: 0, note: '下载失败', fetchedAt: now }
+        }
+        const fileName = chatImageFileName(messageId, fileKey)
+        await fs.writeFile(path.join(imagesDir, fileName), Buffer.from([0xff, 0xd8, 0xff]))
+        return { src: `${CHAT_IMAGE_INSTALLED_REL_DIR}/${fileName}`, bytes: 3, note: null, fetchedAt: now }
+      }
+    }
+    const okSettings = settings()
+    const first = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
+    const expectedName = chatImageFileName('om_1', 'good_key_123456')
+    assert.equal(first[0].images[0].src, `${CHAT_IMAGE_INSTALLED_REL_DIR}/${expectedName}`)
+    assert.equal(first[0].images[0].note, null)
+    assert.ok(isPluginDeclarativeImagePath(first[0].images[0].src ?? ''))
+    assert.equal(loads, 1)
+
+    // Cache hit: no new load, even for manual/periodic refreshes.
+    now = 2000
+    const second = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
+    assert.equal(second[0].images[0].src, `${CHAT_IMAGE_INSTALLED_REL_DIR}/${expectedName}`)
+    assert.equal(loads, 1)
+
+    // If the file vanished (reinstall/prune), the cache entry is regenerated.
+    await fs.rm(path.join(imagesDir, expectedName), { force: true })
+    const regenerated = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
+    assert.equal(regenerated[0].images[0].src, `${CHAT_IMAGE_INSTALLED_REL_DIR}/${expectedName}`)
+    assert.equal(loads, 2)
+
+    // Failures are cached for CHAT_IMAGE_RETRY_MS and then retried.
+    const failed = await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+    assert.equal(failed[0].images[0].src, null)
+    assert.equal(failed[0].images[0].note, '下载失败')
+    assert.equal(loads, 3)
+    await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+    assert.equal(loads, 3)
+    now += 61_000
+    await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+    assert.equal(loads, 4)
+
+    // Only the newest CHAT_MAX_IMAGES images are considered, and all of them get a src.
+    const many: BridgeChatMessage[] = []
+    for (let i = 0; i < 8; i += 1) many.push(imageMessage(`om_many_${i}`, [`key_${i}_123456`], `2026-12-19 21:${10 + i}`))
+    loads = 0
+    const limited = await resolveChatImages(okSettings, many, createChatImageCache(), { ...deps, now: () => 10_000 })
+    assert.equal(loads, CHAT_MAX_IMAGES)
+    // Oldest two (om_many_0/1) weren't considered; newest six got thumbnails.
+    assert.equal(limited[0].images[0].src, null)
+    assert.equal(limited[1].images[0].src, null)
+    for (const message of limited.slice(2)) {
+      const src = message.images[0].src ?? ''
+      assert.ok(src.startsWith(`${CHAT_IMAGE_INSTALLED_REL_DIR}/`))
+      assert.ok(isPluginDeclarativeImagePath(src))
+    }
+  } finally {
+    await fs.rm(imagesDir, { recursive: true, force: true })
+  }
+})
+
+test('dev checkout image paths (.orca/chat-images) are also valid Image paths', () => {
+  const name = chatImageFileName('om_1', 'key_123456789')
+  assert.ok(isPluginDeclarativeImagePath(`${CHAT_IMAGE_INSTALLED_REL_DIR}/${name}`))
+  assert.ok(isPluginDeclarativeImagePath(`${CHAT_IMAGE_DEV_REL_DIR}/${name}`))
+  assert.match(`${CHAT_IMAGE_INSTALLED_REL_DIR}/${name}`, /^\.git\/chat-images\/[0-9a-f]{40}\.jpg$/)
+  assert.match(`${CHAT_IMAGE_DEV_REL_DIR}/${name}`, /^\.orca\/chat-images\/[0-9a-f]{40}\.jpg$/)
+})
+
+test('pruneChatImages keeps current snapshot files and the newest 30, deleting older ones', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-prune-'))
+  try {
+    const names: string[] = []
+    const base = 1_700_000_000_000
+    for (let i = 0; i < 35; i += 1) {
+      const name = chatImageFileName('om_prune', `file_${i}`)
+      names.push(name)
+      await fs.writeFile(path.join(dir, name), Buffer.from([0xff, 0xd8, 0xff]))
+      const time = new Date(base + i * 1000)
+      await fs.utimes(path.join(dir, name), time, time)
+    }
+    const keepName = chatImageFileName('om_prune', 'keep')
+    await fs.writeFile(path.join(dir, keepName), Buffer.from([0xff, 0xd8, 0xff]))
+    const oldest = new Date(base - 10_000)
+    await fs.utimes(path.join(dir, keepName), oldest, oldest)
+    await fs.writeFile(path.join(dir, 'unrelated.txt'), 'keep me', 'utf8')
+
+    await pruneChatImages(dir, new Set([keepName]))
+    const remaining = new Set(await fs.readdir(dir))
+    assert.ok(remaining.has(keepName))
+    assert.ok(remaining.has('unrelated.txt'))
+    assert.equal(remaining.size, 32) // keepName + 30 newest + unrelated.txt
+    for (let i = 0; i < 5; i += 1) assert.ok(!remaining.has(names[i]))
+    for (let i = 5; i < 35; i += 1) assert.ok(remaining.has(names[i]))
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('writeChatImageFile refuses paths escaping the plugin root and rejects bad file names', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-root-'))
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-outside-'))
+  try {
+    const location = await chatImageLocationForRoot(root)
+    const fileName = chatImageFileName('om_1', 'key_123456789')
+
+    // Normal write succeeds inside the plugin root.
+    await writeChatImageFile(location, fileName, Buffer.from([0xff, 0xd8, 0xff]))
+    assert.equal(path.dirname(location.dir), path.join(path.resolve(root), '.git'))
+
+    await assert.rejects(async () => writeChatImageFile(location, '../escape.jpg', Buffer.from([1])))
+    await assert.rejects(async () => writeChatImageFile(location, 'not-a-hash.jpg', Buffer.from([1])))
+
+    // A symlinked chat-images directory pointing outside the root is refused.
+    const symRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-sym-'))
+    try {
+      const symLocation = await chatImageLocationForRoot(symRoot)
+      await fs.mkdir(path.join(symRoot, '.git'), { recursive: true })
+      await fs.symlink(outside, symLocation.dir)
+      await assert.rejects(async () => writeChatImageFile(symLocation, fileName, Buffer.from([1])))
+      assert.deepEqual(await fs.readdir(outside), [])
+    } finally {
+      await fs.rm(symRoot, { recursive: true, force: true })
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(outside, { recursive: true, force: true })
+  }
+})
+
+test('loadChatImage downloads to /tmp, runs sips, writes a JPEG under the images dir and removes temp files', async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-unit-'))
+  const imagesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-out-'))
   try {
     const cache = createChatImageCache()
     let sipsCalls = 0
     const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])
     const resolved = await resolveChatImages(settings({ ownerChatId: 'oc_x' }), [imageMessage('om_1', ['key_good_123456'])], cache, {
       tmpRoot,
+      imagesDir,
       now: () => 42,
       run: async (args) => {
         const outIndex = args.indexOf('--output')
@@ -475,15 +592,18 @@ test('loadChatImage downloads to /tmp, runs sips, returns a data URI and removes
       }
     })
     const image = resolved[0].images[0]
+    const fileName = chatImageFileName('om_1', 'key_good_123456')
     assert.equal(image.note, null)
-    assert.equal(image.dataUri, `data:image/jpeg;base64,${jpegBytes.toString('base64')}`)
+    assert.equal(image.src, `${CHAT_IMAGE_INSTALLED_REL_DIR}/${fileName}`)
+    assert.deepEqual(await fs.readFile(path.join(imagesDir, fileName)), jpegBytes)
     assert.equal(sipsCalls, 1)
     // The temporary download directory was cleaned up.
     assert.deepEqual(await fs.readdir(tmpRoot), [])
 
-    // Oversized thumbnails are skipped with a placeholder instead of being sent.
+    // Oversized thumbnails are skipped with a placeholder instead of being written.
     const oversized = await resolveChatImages(settings({ ownerChatId: 'oc_x' }), [imageMessage('om_big', ['key_big_123456'])], createChatImageCache(), {
       tmpRoot,
+      imagesDir,
       now: () => 43,
       run: async (args) => {
         const outPath = args[args.indexOf('--output') + 1]
@@ -496,10 +616,35 @@ test('loadChatImage downloads to /tmp, runs sips, returns a data URI and removes
         return ''
       }
     })
-    assert.equal(oversized[0].images[0].dataUri, null)
+    assert.equal(oversized[0].images[0].src, null)
     assert.equal(oversized[0].images[0].note, '图片过大')
+    assert.equal((await fs.readdir(imagesDir)).length, 1)
+    assert.deepEqual(await fs.readdir(tmpRoot), [])
+
+    // If writing the thumbnail fails, the panel gets the placeholder note.
+    const blockedDir = path.join(tmpRoot, 'blocked')
+    await fs.writeFile(blockedDir, 'not a directory', 'utf8')
+    const saveFailed = await resolveChatImages(settings({ ownerChatId: 'oc_x' }), [imageMessage('om_save', ['key_save_123456'])], createChatImageCache(), {
+      tmpRoot,
+      imagesDir: blockedDir,
+      now: () => 44,
+      run: async (args) => {
+        const outPath = args[args.indexOf('--output') + 1]
+        await fs.writeFile(outPath, Buffer.from([1]))
+        return JSON.stringify({ ok: true, data: {} })
+      },
+      runSips: async (_command, args) => {
+        const outPath = args[args.indexOf('--out') + 1]
+        await fs.writeFile(outPath, jpegBytes)
+        return ''
+      }
+    })
+    assert.equal(saveFailed[0].images[0].src, null)
+    assert.equal(saveFailed[0].images[0].note, '保存失败')
+    await fs.rm(blockedDir, { force: true })
     assert.deepEqual(await fs.readdir(tmpRoot), [])
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true })
+    await fs.rm(imagesDir, { recursive: true, force: true })
   }
 })

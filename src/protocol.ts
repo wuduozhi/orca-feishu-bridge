@@ -75,7 +75,7 @@ export interface BridgeLogView {
   exists: boolean
   size: number
   mtimeMs: number | null
-  /** Last lines of logs/feishu-bridge.log, capped well below Orca's 16 KiB text limit. */
+  /** Last lines of logs/feishu-bridge.log, newest first; capped well below Orca's 16 KiB text limit. */
   tail: string
   error: string | null
 }
@@ -113,9 +113,12 @@ export interface BridgeChatImage {
   messageId: string
   /** lark-cli image file key (`img_v3_...`). */
   fileKey: string
-  /** Small JPEG thumbnail as a data URI, or null when unavailable (see `note`). */
-  dataUri: string | null
-  /** Short placeholder reason when `dataUri` is null (下载失败 / 图片过大 / 缩略图生成失败 / ...). */
+  /**
+   * Plugin-relative JPEG thumbnail path (e.g. `.git/chat-images/<sha1>.jpg` for installed plugins
+   * or `.orca/chat-images/<sha1>.jpg` for dev checkouts), or null when unavailable (see `note`).
+   */
+  src: string | null
+  /** Short placeholder reason when `src` is null (下载失败 / 图片过大 / 缩略图生成失败 / 保存失败 / ...). */
   note: string | null
 }
 

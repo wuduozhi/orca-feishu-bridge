@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/只读聊天记录与图片缩略图）、状态栏与命令；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"

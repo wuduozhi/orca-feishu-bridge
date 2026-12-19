@@ -31,7 +31,9 @@ test('readLogTail returns the last lines and handles missing files', async () =>
     assert.equal(view.exists, true)
     assert.equal(view.error, null)
     assert.equal(view.size > 0, true)
-    assert.deepEqual(view.tail.split('\n'), lines.slice(-5))
+    // Newest line first at the top of the section.
+    assert.deepEqual(view.tail.split('\n'), lines.slice(-5).reverse())
+    assert.equal(view.tail.split('\n')[0], lines[lines.length - 1])
     assert.equal(typeof view.mtimeMs, 'number')
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
@@ -46,7 +48,7 @@ test('readLogTail truncates by byte budget without breaking lines', async () => 
     await fs.writeFile(file, `${lines.join('\n')}\n`, 'utf8')
     const view = await readLogTail(file, 200, 100)
     const got = view.tail.split('\n')
-    assert.equal(got[got.length - 1], lines[lines.length - 1])
+    assert.equal(got[0], lines[lines.length - 1])
     assert.ok(got.every((line) => lines.includes(line)), 'no partial first line')
     assert.ok(view.tail.length < 300)
   } finally {
@@ -160,7 +162,7 @@ test('readBotFiles and readFileSignature use botHome paths', async () => {
     await fs.writeFile(paths.topics, JSON.stringify({ topics: [] }), 'utf8')
 
     const files = await readBotFiles(settings, now)
-    assert.equal(files.log.tail, 'hello\nworld')
+    assert.equal(files.log.tail, 'world\nhello')
     assert.equal(files.sweep.exists, true)
     assert.equal(files.topics.exists, true)
 
