@@ -24,11 +24,14 @@ export const CHAT_IMAGE_MAX_EDGE = 480
 /** Raw JPEG cap per thumbnail; well below Orca's 8 MiB panel image limit. */
 export const CHAT_IMAGE_MAX_BYTES = 512 * 1024
 export const CHAT_IMAGE_KEEP_RECENT = 30
-export const CHAT_IMAGE_TIMEOUT_MS = 10_000
+/** Image downloads from lark-cli can take several seconds (large screenshots ~4s). */
+export const CHAT_IMAGE_TIMEOUT_MS = 30_000
 export const CHAT_IMAGE_SIPS_TIMEOUT_MS = 5_000
+/** Failed image loads retry sooner on timeout than on other errors. */
+export const CHAT_IMAGE_TIMEOUT_RETRY_MS = 15_000
 export const CHAT_IMAGE_RETRY_MS = 60_000
 export const CHAT_IMAGE_CACHE_MAX = 64
-export const CHAT_IMAGE_CONCURRENCY = 3
+export const CHAT_IMAGE_CONCURRENCY = 2
 /**
  * Orca hashes every file in an installed plugin folder (only a root `.git` entry is skipped) to
  * verify integrity before opening a panel or spawning the worker, so runtime thumbnails live under
@@ -362,6 +365,11 @@ export function chatImageCacheKey(messageId: string, fileKey: string): string {
   return `${messageId}:${fileKey}`
 }
 
+/** How long a failed image load waits before retrying (timeouts retry sooner). */
+export function chatImageRetryMs(note: string | null): number {
+  return note === '下载超时' ? CHAT_IMAGE_TIMEOUT_RETRY_MS : CHAT_IMAGE_RETRY_MS
+}
+
 /** Stable, path-safe thumbnail name derived from the message id and file key. */
 export function chatImageFileName(messageId: string, fileKey: string): string {
   return `${createHash('sha1').update(`${messageId}:${fileKey}`).digest('hex')}.jpg`
@@ -689,7 +697,7 @@ export async function resolveChatImages(
       stale.push(ref)
       continue
     }
-    if (now() - cached.fetchedAt >= CHAT_IMAGE_RETRY_MS) stale.push(ref)
+    if (now() - cached.fetchedAt >= chatImageRetryMs(cached.note)) stale.push(ref)
   }
   if (stale.length > 0) {
     const loaded = await mapWithConcurrency(stale, CHAT_IMAGE_CONCURRENCY, (ref) =>

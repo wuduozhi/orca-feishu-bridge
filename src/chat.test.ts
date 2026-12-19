@@ -3,15 +3,21 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
+  CHAT_IMAGE_CONCURRENCY,
   CHAT_IMAGE_DEV_REL_DIR,
   CHAT_IMAGE_INSTALLED_REL_DIR,
   CHAT_IMAGE_MAX_BYTES,
+  CHAT_IMAGE_RETRY_MS,
+  CHAT_IMAGE_SIPS_TIMEOUT_MS,
+  CHAT_IMAGE_TIMEOUT_MS,
+  CHAT_IMAGE_TIMEOUT_RETRY_MS,
   CHAT_MAX_IMAGES,
   CHAT_MAX_MESSAGES,
   CHAT_TEXT_MAX_CHARS,
   ChatError,
   chatImageFileName,
   chatImageLocationForRoot,
+  chatImageRetryMs,
   createChatImageCache,
   extractImageKeys,
   fetchChatView,
@@ -429,17 +435,26 @@ test('resolveChatImages caches thumbnails, regenerates missing files, respects t
     const cache = createChatImageCache()
     let now = 1000
     let loads = 0
+    let active = 0
+    let maxActive = 0
     const deps = {
       imagesDir,
       now: () => now,
       loadImage: async (_settings: BridgeSettings, messageId: string, fileKey: string): Promise<CachedChatImage> => {
         loads += 1
-        if (fileKey.includes('bad')) {
-          return { src: null, bytes: 0, note: '下载失败', fetchedAt: now }
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        try {
+          if (fileKey.includes('bad')) {
+            return { src: null, bytes: 0, note: '下载失败', fetchedAt: now }
+          }
+          const fileName = chatImageFileName(messageId, fileKey)
+          await fs.writeFile(path.join(imagesDir, fileName), Buffer.from([0xff, 0xd8, 0xff]))
+          return { src: `${CHAT_IMAGE_INSTALLED_REL_DIR}/${fileName}`, bytes: 3, note: null, fetchedAt: now }
+        } finally {
+          active -= 1
         }
-        const fileName = chatImageFileName(messageId, fileKey)
-        await fs.writeFile(path.join(imagesDir, fileName), Buffer.from([0xff, 0xd8, 0xff]))
-        return { src: `${CHAT_IMAGE_INSTALLED_REL_DIR}/${fileName}`, bytes: 3, note: null, fetchedAt: now }
       }
     }
     const okSettings = settings()
@@ -469,7 +484,10 @@ test('resolveChatImages caches thumbnails, regenerates missing files, respects t
     assert.equal(loads, 3)
     await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
     assert.equal(loads, 3)
-    now += 61_000
+    now += 15_000
+    await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+    assert.equal(loads, 3)
+    now += 46_000
     await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
     assert.equal(loads, 4)
 
@@ -477,8 +495,10 @@ test('resolveChatImages caches thumbnails, regenerates missing files, respects t
     const many: BridgeChatMessage[] = []
     for (let i = 0; i < 8; i += 1) many.push(imageMessage(`om_many_${i}`, [`key_${i}_123456`], `2026-12-19 21:${10 + i}`))
     loads = 0
+    maxActive = 0
     const limited = await resolveChatImages(okSettings, many, createChatImageCache(), { ...deps, now: () => 10_000 })
     assert.equal(loads, CHAT_MAX_IMAGES)
+    assert.equal(maxActive, CHAT_IMAGE_CONCURRENCY)
     // Oldest two (om_many_0/1) weren't considered; newest six got thumbnails.
     assert.equal(limited[0].images[0].src, null)
     assert.equal(limited[1].images[0].src, null)
@@ -487,6 +507,55 @@ test('resolveChatImages caches thumbnails, regenerates missing files, respects t
       assert.ok(src.startsWith(`${CHAT_IMAGE_INSTALLED_REL_DIR}/`))
       assert.ok(isPluginDeclarativeImagePath(src))
     }
+  } finally {
+    await fs.rm(imagesDir, { recursive: true, force: true })
+  }
+})
+
+test('image download settings allow slow downloads and retry timeouts after 15s', async () => {
+  assert.equal(CHAT_IMAGE_TIMEOUT_MS, 30_000)
+  assert.equal(CHAT_IMAGE_SIPS_TIMEOUT_MS, 5_000)
+  assert.equal(CHAT_IMAGE_CONCURRENCY, 2)
+  assert.equal(CHAT_IMAGE_TIMEOUT_RETRY_MS, 15_000)
+  assert.equal(CHAT_IMAGE_RETRY_MS, 60_000)
+  assert.equal(chatImageRetryMs('下载超时'), 15_000)
+  assert.equal(chatImageRetryMs('下载失败'), 60_000)
+
+  const imagesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-timeout-'))
+  try {
+    const cache = createChatImageCache()
+    let now = 1000
+    let timeoutLoads = 0
+    const timeoutDeps = {
+      imagesDir,
+      now: () => now,
+      loadImage: async (): Promise<CachedChatImage> => {
+        timeoutLoads += 1
+        return { src: null, bytes: 0, note: '下载超时', fetchedAt: now }
+      }
+    }
+    const first = await resolveChatImages(
+      settings(),
+      [imageMessage('om_timeout', ['timeout_key_123456'])],
+      cache,
+      timeoutDeps
+    )
+    assert.equal(first[0].images[0].note, '下载超时')
+    assert.equal(timeoutLoads, 1)
+    // Not retried before 15 seconds.
+    now += 14_000
+    await resolveChatImages(settings(), [imageMessage('om_timeout', ['timeout_key_123456'])], cache, timeoutDeps)
+    assert.equal(timeoutLoads, 1)
+    // Retried once 15 seconds have passed.
+    now += 1_000
+    const retried = await resolveChatImages(
+      settings(),
+      [imageMessage('om_timeout', ['timeout_key_123456'])],
+      cache,
+      timeoutDeps
+    )
+    assert.equal(retried[0].images[0].note, '下载超时')
+    assert.equal(timeoutLoads, 2)
   } finally {
     await fs.rm(imagesDir, { recursive: true, force: true })
   }
