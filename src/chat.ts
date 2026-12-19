@@ -2,7 +2,9 @@
 // same `lark-cli` binary the Python bridge uses; the panel itself never makes network calls.
 // Error messages are deliberately generic so message bodies or credentials never reach logs.
 import { execFile } from 'node:child_process'
-import type { BridgeChatKind, BridgeChatMessage, BridgeChatView } from './protocol'
+import { promises as fs } from 'node:fs'
+import * as path from 'node:path'
+import type { BridgeChatImage, BridgeChatKind, BridgeChatMessage, BridgeChatView } from './protocol'
 import type { BridgeSettings } from './settings'
 
 export const CHAT_MAX_MESSAGES = 30
@@ -13,7 +15,35 @@ export const LARK_CLI_MAX_BUFFER = 2 * 1024 * 1024
 /** How often the worker refreshes chat history while it is alive. */
 export const CHAT_REFRESH_MS = 10_000
 
+/** Image thumbnails shown per snapshot (newest first) and per message. */
+export const CHAT_MAX_IMAGES = 6
+export const CHAT_MAX_IMAGES_PER_MESSAGE = 4
+export const CHAT_IMAGE_MAX_EDGE = 480
+/** Raw JPEG cap per thumbnail. Keeps each data URI under Markdown's 64 KiB prop limit. */
+export const CHAT_IMAGE_MAX_BYTES = 44_000
+export const CHAT_IMAGE_DATA_URI_MAX_CHARS = 60_000
+/** Total base64 data URI budget across all images in one snapshot (panel posts use <= 256 KiB). */
+export const CHAT_IMAGE_TOTAL_DATA_CHARS = 140_000
+export const CHAT_IMAGE_TIMEOUT_MS = 10_000
+export const CHAT_IMAGE_SIPS_TIMEOUT_MS = 5_000
+export const CHAT_IMAGE_RETRY_MS = 60_000
+export const CHAT_IMAGE_CACHE_MAX = 64
+export const CHAT_IMAGE_CONCURRENCY = 3
+/**
+ * lark-cli only writes to cwd, /tmp or ~/files. On macOS os.tmpdir() is /var/folders/... which is
+ * not on that allowlist, so use /tmp directly (it is the platform temp dir on macOS and Linux).
+ */
+export const CHAT_IMAGE_TMP_ROOT = process.platform === 'win32' ? '' : '/tmp'
+const SIPS_COMMAND = '/usr/bin/sips'
+
 export type LarkCliRunner = (
+  args: string[],
+  env: Record<string, string>,
+  timeoutMs: number
+) => Promise<string>
+
+export type CommandRunner = (
+  command: string,
   args: string[],
   env: Record<string, string>,
   timeoutMs: number
@@ -53,35 +83,40 @@ export function larkCliEnv(settings: BridgeSettings): Record<string, string> {
   return { PATH: settings.pathEnv, HOME: settings.homeDir }
 }
 
-export const runLarkCli: LarkCliRunner = (args, env, timeoutMs) => {
+function commandError(command: string, error: unknown, timeoutMs: number): ChatError {
+  const info = (error ?? {}) as { code?: unknown; killed?: unknown; signal?: unknown }
+  const label = command.split('/').pop() || command
+  if (info.code === 'ENOENT') return new ChatError(`找不到 ${label}（检查 PATH 设置）`)
+  if (info.killed === true || info.signal === 'SIGTERM') {
+    return new ChatError(`${label} 超时（${Math.round(timeoutMs / 1000)} 秒）`)
+  }
+  if (typeof info.code === 'number') return new ChatError(`${label} 退出码 ${info.code}`)
+  return new ChatError(`${label} 执行失败`)
+}
+
+export const runCommand: CommandRunner = (command, args, env, timeoutMs) => {
   return new Promise<string>((resolve, reject) => {
     try {
       execFile(
-        'lark-cli',
+        command,
         args,
         { env, timeout: timeoutMs, maxBuffer: LARK_CLI_MAX_BUFFER, encoding: 'utf8' },
         (error, stdout) => {
           if (error) {
-            const info = error as unknown as { code?: unknown; killed?: unknown; signal?: unknown }
-            if (info.code === 'ENOENT') {
-              reject(new ChatError('找不到 lark-cli（检查 PATH 设置）'))
-            } else if (info.killed === true || info.signal === 'SIGTERM') {
-              reject(new ChatError(`lark-cli 超时（${Math.round(timeoutMs / 1000)} 秒）`))
-            } else if (typeof info.code === 'number') {
-              reject(new ChatError(`lark-cli 退出码 ${info.code}`))
-            } else {
-              reject(new ChatError('lark-cli 执行失败'))
-            }
+            reject(commandError(command, error, timeoutMs))
             return
           }
           resolve(typeof stdout === 'string' ? stdout : '')
         }
       )
-    } catch {
-      reject(new ChatError('lark-cli 执行失败'))
+    } catch (err) {
+      reject(commandError(command, err, timeoutMs))
     }
   })
 }
+
+export const runLarkCli: LarkCliRunner = (args, env, timeoutMs) =>
+  runCommand('lark-cli', args, env, timeoutMs)
 
 function stripControlChars(value: string): string {
   return value
@@ -126,10 +161,68 @@ export function normalizeChatKind(msgType: unknown): BridgeChatKind {
   return 'other'
 }
 
-function normalizeChatText(content: unknown, msgType: unknown, kind: BridgeChatKind): string {
-  const cleaned = cleanLine(content, CHAT_TEXT_MAX_CHARS)
+const IMAGE_KEY_SOURCE = 'img_[A-Za-z0-9_-]{8,}'
+const MD_IMAGE_PATTERN = new RegExp(`!\\[[^\\]]*\\]\\(\\s*(${IMAGE_KEY_SOURCE})\\s*\\)`, 'g')
+const BRACKET_IMAGE_PATTERN = new RegExp(`\\[\\s*Image:\\s*(${IMAGE_KEY_SOURCE})\\s*\\]`, 'gi')
+const BARE_IMAGE_PATTERN = new RegExp(IMAGE_KEY_SOURCE, 'g')
+const MIN_IMAGE_KEY_LENGTH = 12
+
+function cleanImageKey(raw: string): string {
+  return raw.trim().replace(/[_-]+$/, '')
+}
+
+/**
+ * Image keys in a message. Markdown `![Image](img_...)` and lark-cli's `[Image: img_...]` are
+ * recognized in any message; bare `img_...` keys only for image/post message types. Short
+ * tokens like `img_v3_…` in ordinary prose are ignored.
+ */
+export function extractImageKeys(content: string, msgType: unknown): string[] {
+  const keys: string[] = []
+  const add = (raw: string): void => {
+    const key = cleanImageKey(raw)
+    if (key.length < MIN_IMAGE_KEY_LENGTH || keys.includes(key) || keys.length >= CHAT_MAX_IMAGES_PER_MESSAGE) {
+      return
+    }
+    keys.push(key)
+  }
+  const text = typeof content === 'string' ? content : ''
+  for (const pattern of [MD_IMAGE_PATTERN, BRACKET_IMAGE_PATTERN]) {
+    const re = new RegExp(pattern.source, pattern.flags)
+    let match: RegExpExecArray | null
+    while ((match = re.exec(text)) !== null) add(match[1])
+  }
+  const type = typeof msgType === 'string' ? msgType.trim().toLowerCase() : ''
+  if (type === 'image' || type === 'post') {
+    const re = new RegExp(BARE_IMAGE_PATTERN.source, 'g')
+    let match: RegExpExecArray | null
+    while ((match = re.exec(text)) !== null) add(match[0])
+  }
+  return keys
+}
+
+function stripImageMarkers(value: string): string {
+  return value
+    .replace(new RegExp(MD_IMAGE_PATTERN.source, 'g'), ' ')
+    .replace(new RegExp(BRACKET_IMAGE_PATTERN.source, 'gi'), ' ')
+}
+
+function normalizeChatText(content: unknown, msgType: unknown, kind: BridgeChatKind, imageKeys: string[]): string {
+  if (typeof content !== 'string') return ''
+  let raw = stripControlChars(content)
+  if (imageKeys.length > 0) raw = stripImageMarkers(raw)
+  const cleaned = truncate(
+    raw
+      .replace(/\s+/g, ' ')
+      .trim(),
+    CHAT_TEXT_MAX_CHARS
+  )
   if (kind !== 'other') return cleaned
-  // Non-text payloads (images, files, cards) often carry JSON; show a short placeholder instead.
+  if (imageKeys.length > 0) {
+    // Image messages often carry JSON or just an `[Image: key]` marker; the thumbnail replaces it.
+    if (!cleaned || /^[{\[]/.test(cleaned)) return ''
+    return cleaned
+  }
+  // Non-text payloads (files, cards) often carry JSON; show a short placeholder instead.
   if (cleaned && !cleaned.startsWith('{')) return cleaned
   const label = cleanLine(msgType, 24) || 'other'
   return `[${label}]`
@@ -141,6 +234,10 @@ function hasReplyMarker(raw: Record<string, unknown>): boolean {
     if (typeof value === 'string' ? value.trim() !== '' : Boolean(value)) return true
   }
   return false
+}
+
+function placeholderImage(messageId: string, fileKey: string): BridgeChatImage {
+  return { messageId, fileKey, dataUri: null, note: null }
 }
 
 /**
@@ -156,13 +253,17 @@ export function normalizeChatMessages(raw: unknown, limit = CHAT_MAX_MESSAGES): 
     const entry = item as Record<string, unknown>
     if (entry.deleted === true) return
     const kind = normalizeChatKind(entry.msg_type)
+    const content = typeof entry.content === 'string' ? entry.content : ''
+    const messageId = cleanLine(entry.message_id, 120)
+    const imageKeys = extractImageKeys(content, entry.msg_type)
     const message: BridgeChatMessage = {
-      messageId: cleanLine(entry.message_id, 120),
+      messageId,
       time: cleanLine(entry.create_time, 40),
       sender: normalizeChatSender(entry.sender),
       kind,
-      text: normalizeChatText(entry.content, entry.msg_type, kind),
-      isReply: hasReplyMarker(entry)
+      text: normalizeChatText(content, entry.msg_type, kind, imageKeys),
+      isReply: hasReplyMarker(entry),
+      images: imageKeys.map((fileKey) => placeholderImage(messageId, fileKey))
     }
     parsed.push({ message, index })
   })
@@ -228,4 +329,249 @@ export async function fetchChatView(
   } catch (err) {
     return { ...base, chatId, error: safeChatError(err) }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Image thumbnails (download via lark-cli, shrink with sips, cache in memory)
+
+export interface CachedChatImage {
+  dataUri: string | null
+  /** Raw JPEG bytes when dataUri is present. */
+  bytes: number
+  note: string | null
+  fetchedAt: number
+}
+
+export type ChatImageCache = Map<string, CachedChatImage>
+
+export function createChatImageCache(): ChatImageCache {
+  return new Map()
+}
+
+export function chatImageCacheKey(messageId: string, fileKey: string): string {
+  return `${messageId}:${fileKey}`
+}
+
+export function resourceDownloadArgs(messageId: string, fileKey: string, outputPath: string): string[] {
+  return [
+    'im',
+    '+messages-resources-download',
+    '--as',
+    'bot',
+    '--message-id',
+    messageId,
+    '--file-key',
+    fileKey,
+    '--type',
+    'image',
+    '--output',
+    outputPath
+  ]
+}
+
+export interface ChatImageDeps {
+  run?: LarkCliRunner
+  runSips?: CommandRunner
+  tmpRoot?: string
+  now?: () => number
+  /** Test hook: replace the whole download+thumbnail step. */
+  loadImage?: (settings: BridgeSettings, messageId: string, fileKey: string) => Promise<CachedChatImage>
+}
+
+function parseDownloadOutput(stdout: string, fallbackPath: string): string {
+  let doc: unknown
+  try {
+    doc = JSON.parse(stdout)
+  } catch {
+    throw new ChatError('下载结果不是合法 JSON')
+  }
+  if (!doc || typeof doc !== 'object' || (doc as { ok?: unknown }).ok !== true) {
+    throw new ChatError('图片下载失败')
+  }
+  const data = (doc as { data?: unknown }).data
+  const saved = data && typeof data === 'object' ? (data as { saved_path?: unknown }).saved_path : undefined
+  return typeof saved === 'string' && saved.trim() !== '' ? saved.trim() : fallbackPath
+}
+
+const THUMB_ATTEMPTS: ReadonlyArray<{ edge: number; quality: number }> = [
+  { edge: CHAT_IMAGE_MAX_EDGE, quality: 60 },
+  { edge: CHAT_IMAGE_MAX_EDGE, quality: 35 },
+  { edge: 320, quality: 40 }
+]
+
+async function loadChatImage(
+  settings: BridgeSettings,
+  messageId: string,
+  fileKey: string,
+  deps: ChatImageDeps
+): Promise<CachedChatImage> {
+  const now = deps.now ?? (() => Date.now())
+  const run = deps.run ?? runLarkCli
+  const runSips = deps.runSips ?? runCommand
+  const tmpRoot = deps.tmpRoot ?? CHAT_IMAGE_TMP_ROOT
+  const failure = (note: string): CachedChatImage => ({ dataUri: null, bytes: 0, note, fetchedAt: now() })
+  let dir = ''
+  try {
+    await fs.mkdir(tmpRoot, { recursive: true })
+    dir = await fs.mkdtemp(path.join(tmpRoot, 'orca-feishu-chat-'))
+    const outputPath = path.join(dir, 'image.bin')
+    const stdout = await run(
+      resourceDownloadArgs(messageId, fileKey, outputPath),
+      larkCliEnv(settings),
+      CHAT_IMAGE_TIMEOUT_MS
+    )
+    const downloadedPath = parseDownloadOutput(stdout, outputPath)
+    let stats = await fs.stat(downloadedPath).catch(() => null)
+    if (!stats || !stats.isFile()) stats = await fs.stat(outputPath).catch(() => null)
+    if (!stats || !stats.isFile()) return failure('下载失败')
+    if (process.platform !== 'darwin') return failure('缩略图不可用')
+    for (const attempt of THUMB_ATTEMPTS) {
+      const thumbPath = path.join(dir, `thumb-${attempt.edge}-${attempt.quality}.jpg`)
+      try {
+        await runSips(
+          SIPS_COMMAND,
+          [
+            '-Z',
+            String(attempt.edge),
+            '-s',
+            'format',
+            'jpeg',
+            '-s',
+            'formatOptions',
+            String(attempt.quality),
+            '--out',
+            thumbPath,
+            downloadedPath
+          ],
+          larkCliEnv(settings),
+          CHAT_IMAGE_SIPS_TIMEOUT_MS
+        )
+      } catch {
+        return failure('缩略图生成失败')
+      }
+      const thumbStats = await fs.stat(thumbPath).catch(() => null)
+      if (!thumbStats || !thumbStats.isFile()) return failure('缩略图生成失败')
+      if (thumbStats.size > CHAT_IMAGE_MAX_BYTES) continue
+      const bytes = await fs.readFile(thumbPath)
+      const dataUri = `data:image/jpeg;base64,${bytes.toString('base64')}`
+      if (dataUri.length > CHAT_IMAGE_DATA_URI_MAX_CHARS) continue
+      return { dataUri, bytes: thumbStats.size, note: null, fetchedAt: now() }
+    }
+    return failure('图片过大')
+  } catch (err) {
+    if (err instanceof ChatError && err.message.includes('超时')) return failure('下载超时')
+    return failure('下载失败')
+  } finally {
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+}
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      results[index] = await fn(items[index])
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+function evictImageCache(cache: ChatImageCache): void {
+  while (cache.size > CHAT_IMAGE_CACHE_MAX) {
+    let oldestKey: string | null = null
+    let oldestAt = Infinity
+    for (const [key, entry] of cache) {
+      if (entry.fetchedAt < oldestAt) {
+        oldestAt = entry.fetchedAt
+        oldestKey = key
+      }
+    }
+    if (oldestKey === null) break
+    cache.delete(oldestKey)
+  }
+}
+
+/**
+ * Fill image placeholders with cached/new thumbnails. Newest images win the per-snapshot count
+ * and data-URI budget; older or oversized ones keep `dataUri: null` (plus a short note) so the
+ * panel can show a `[图片]` fallback. Never downloads more than CHAT_MAX_IMAGES per refresh.
+ */
+export async function resolveChatImages(
+  settings: BridgeSettings,
+  messages: BridgeChatMessage[],
+  cache: ChatImageCache,
+  deps: ChatImageDeps = {}
+): Promise<BridgeChatMessage[]> {
+  const now = deps.now ?? (() => Date.now())
+  const loadImage =
+    deps.loadImage ??
+    ((s: BridgeSettings, messageId: string, fileKey: string) => loadChatImage(s, messageId, fileKey, deps))
+
+  const newestFirst: Array<{ messageId: string; fileKey: string; key: string }> = []
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    for (const image of messages[i].images) {
+      newestFirst.push({
+        messageId: image.messageId,
+        fileKey: image.fileKey,
+        key: chatImageCacheKey(image.messageId, image.fileKey)
+      })
+    }
+  }
+  const considered = newestFirst.slice(0, CHAT_MAX_IMAGES)
+  const consideredKeys = new Set(considered.map((ref) => ref.key))
+
+  const stale: typeof considered = []
+  for (const ref of considered) {
+    const cached = cache.get(ref.key)
+    if (!cached) {
+      stale.push(ref)
+      continue
+    }
+    if (cached.dataUri !== null) {
+      cache.set(ref.key, { ...cached, fetchedAt: now() })
+      continue
+    }
+    if (now() - cached.fetchedAt >= CHAT_IMAGE_RETRY_MS) stale.push(ref)
+  }
+  if (stale.length > 0) {
+    const loaded = await mapWithConcurrency(stale, CHAT_IMAGE_CONCURRENCY, (ref) =>
+      loadImage(settings, ref.messageId, ref.fileKey)
+    )
+    stale.forEach((ref, index) => {
+      cache.set(ref.key, loaded[index])
+    })
+  }
+  evictImageCache(cache)
+
+  // Choose which thumbnails fit in this snapshot; newest first gets priority.
+  const selected = new Set<string>()
+  let totalChars = 0
+  for (const ref of considered) {
+    const cached = cache.get(ref.key)
+    if (!cached || !cached.dataUri) continue
+    if (totalChars + cached.dataUri.length > CHAT_IMAGE_TOTAL_DATA_CHARS) continue
+    selected.add(ref.key)
+    totalChars += cached.dataUri.length
+  }
+
+  return messages.map((message) => ({
+    ...message,
+    images: message.images.map((image) => {
+      const key = chatImageCacheKey(image.messageId, image.fileKey)
+      const cached = cache.get(key)
+      if (selected.has(key) && cached?.dataUri) {
+        return { ...image, dataUri: cached.dataUri, note: null }
+      }
+      if (!consideredKeys.has(key)) return { ...image, dataUri: null, note: null }
+      if (!cached) return { ...image, dataUri: null, note: null }
+      if (!cached.dataUri) return { ...image, dataUri: null, note: cached.note }
+      return { ...image, dataUri: null, note: '图片未显示（总大小超限）' }
+    })
+  }))
 }

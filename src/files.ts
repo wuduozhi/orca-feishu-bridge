@@ -17,6 +17,7 @@ export interface BotFilePaths {
 }
 
 export function botFilePaths(settings: BridgeSettings): BotFilePaths {
+  if (!settings.botHome) return { log: '', sweep: '', topics: '', outLog: '', errLog: '' }
   return {
     log: path.join(settings.botHome, 'logs', 'feishu-bridge.log'),
     sweep: path.join(settings.botHome, 'logs', 'feishu-bridge-sweep.json'),
@@ -48,6 +49,7 @@ export async function readLogTail(
     tail: '',
     error: null
   }
+  if (!filePath) return missing
   try {
     const st = await fs.stat(filePath)
     if (!st.isFile()) return missing
@@ -105,6 +107,7 @@ export async function readSweepState(
     expectedSeconds,
     error: null
   }
+  if (!filePath) return base
   try {
     const raw = await fs.readFile(filePath, 'utf8')
     let doc: unknown
@@ -138,6 +141,7 @@ export async function readTopics(filePath: string): Promise<BridgeTopicsView> {
     recent: [],
     error: null
   }
+  if (!filePath) return base
   try {
     const raw = await fs.readFile(filePath, 'utf8')
     let doc: unknown
@@ -182,6 +186,30 @@ export async function readBotFiles(
   settings: BridgeSettings,
   now: number
 ): Promise<Pick<BridgeFilesSnapshot, 'log' | 'sweep' | 'topics'>> {
+  if (!settings.botHome) {
+    return {
+      log: { path: '', exists: false, size: 0, mtimeMs: null, tail: '', error: null },
+      sweep: {
+        path: '',
+        exists: false,
+        lastCheckMs: null,
+        ageSeconds: null,
+        stale: false,
+        expectedSeconds: settings.sweepSeconds,
+        error: null
+      },
+      topics: {
+        path: '',
+        exists: false,
+        total: 0,
+        active: 0,
+        archived: 0,
+        updatedAt: null,
+        recent: [],
+        error: null
+      }
+    }
+  }
   const paths = botFilePaths(settings)
   const [log, sweep, topics] = await Promise.all([
     readLogTail(paths.log),
@@ -199,6 +227,7 @@ export interface BridgeFilesSnapshot {
 
 /** Cheap mtime/size signature used by the worker to notice log, sweep or topics changes. */
 export async function readFileSignature(settings: BridgeSettings): Promise<string> {
+  if (!settings.botHome) return 'missing|missing|missing'
   const paths = botFilePaths(settings)
   const parts = await Promise.all(
     [paths.log, paths.sweep, paths.topics].map(async (file) => {

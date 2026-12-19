@@ -13,6 +13,7 @@ import {
   KeyValue,
   List,
   ListItem,
+  Markdown,
   plugin,
   read,
   Row,
@@ -24,7 +25,7 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import type { BridgeChatMessage, BridgeChatView, BridgeSnapshot } from './protocol'
+import type { BridgeChatMessage, BridgeChatView, BridgeSettingSource, BridgeSnapshot } from './protocol'
 
 type KeyValueItem = { label: string; value: string | number | boolean | null; tone?: Tone; code?: boolean }
 
@@ -113,6 +114,34 @@ function chatSummary(chat: BridgeChatView): string {
   return `${chat.messages.length} 条 · 更新于 ${fmtClock(chat.fetchedAt)}${failed}`
 }
 
+function sourceLabel(source: BridgeSettingSource): string {
+  switch (source) {
+    case 'setting':
+      return '手动设置'
+    case 'detected':
+      return '自动检测'
+    case 'topics':
+      return 'topics.json'
+    case 'bridge-config':
+      return 'bridge-config.json'
+    case 'cache':
+      return '缓存'
+    case 'lark-cli':
+      return 'lark-cli 检测'
+    case 'environment':
+      return '环境变量'
+    case 'ambiguous':
+      return '多个候选'
+    case 'missing':
+    default:
+      return '未解析'
+  }
+}
+
+function withSource(value: string, source: BridgeSettingSource): string {
+  return value ? `${value} · ${sourceLabel(source)}` : '未解析'
+}
+
 function senderLabel(sender: string): string {
   if (sender === 'owner') return '主人'
   if (sender === 'bot') return '机器人'
@@ -142,7 +171,22 @@ function ChatRow({ message }: { message: BridgeChatMessage }) {
             {message.time || '—'}
           </Text>
         </Row>
-        <Text size="sm">{message.text || '（空消息）'}</Text>
+        {message.text ? (
+          <Text size="sm">{message.text}</Text>
+        ) : message.images.length === 0 ? (
+          <Text size="sm">（空消息）</Text>
+        ) : null}
+        {message.images.map((image) =>
+          image.dataUri ? (
+            // The components Image only accepts plugin-relative files (no data URIs), while
+            // Markdown renders data:image/... inline via Orca's sanitized markdown renderer.
+            <Markdown key={`${image.messageId}:${image.fileKey}`} content={`![图片](${image.dataUri})`} />
+          ) : (
+            <Text key={`${image.messageId}:${image.fileKey}`} muted size="xs">
+              {image.note ? `[图片：${image.note}]` : '[图片]'}
+            </Text>
+          )
+        )}
       </Box>
     </Row>
   )
@@ -166,6 +210,16 @@ function describe(snap: BridgeSnapshot): StatusView {
     }
   }
   if (rt.state === 'blocked') {
+    if (rt.blockedReason === 'config') {
+      return {
+        badge: '未配置',
+        tone: 'warning',
+        detail: snap.settings.resolution.botHomeError ?? '未设置 botHome',
+        guidance:
+          '请在 Orca Settings → Plugins → 飞书桥 填写 botHome（包含 scripts/feishu_bridge.py 的机器人目录），' +
+          '或确保 ~/.orca/bots 下只有一个带 feishu_bridge.py 的机器人目录后刷新。'
+      }
+    }
     if (rt.blockedReason === 'launchd') {
       if (snap.launchd.loaded) {
         return {
@@ -347,9 +401,33 @@ export default function Panel() {
           tone: snap.externalPid !== null ? 'warning' : undefined
         },
         { label: '管理开关', value: snap.settings.manageBridge ? '开启 (manageBridge=true)' : '关闭 (manageBridge=false)' },
-        { label: 'botHome', value: snap.settings.botHome, code: true },
-        { label: '脚本', value: snap.settings.scriptPath, code: true },
-        { label: '自动化 ID', value: snap.settings.automationId, code: true }
+        {
+          label: 'botHome',
+          value: snap.settings.botHome
+            ? withSource(snap.settings.botHome, snap.settings.resolution.botHome)
+            : '未配置 · 请在 Settings 填写',
+          code: Boolean(snap.settings.botHome)
+        },
+        { label: '脚本', value: snap.settings.scriptPath || '—', code: Boolean(snap.settings.scriptPath) },
+        {
+          label: 'ownerChatId',
+          value: withSource(snap.settings.ownerChatId, snap.settings.resolution.ownerChatId),
+          code: Boolean(snap.settings.ownerChatId)
+        },
+        {
+          label: 'ownerOpenId',
+          value: snap.settings.ownerOpenId
+            ? withSource(snap.settings.ownerOpenId, snap.settings.resolution.ownerOpenId)
+            : `未解析${snap.settings.resolution.ownerOpenIdError ? `：${snap.settings.resolution.ownerOpenIdError}` : ''}`
+        },
+        {
+          label: '自动化 ID',
+          value: snap.settings.automationId
+            ? withSource(snap.settings.automationId, snap.settings.resolution.automationId)
+            : `未解析${snap.settings.resolution.automationIdError ? `：${snap.settings.resolution.automationIdError}` : ''}`
+        },
+        { label: 'HOME', value: withSource(snap.settings.homeDir, snap.settings.resolution.homeDir), code: true },
+        { label: 'PATH', value: withSource(snap.settings.pathEnv, snap.settings.resolution.pathEnv), code: true }
       ]
     : []
 

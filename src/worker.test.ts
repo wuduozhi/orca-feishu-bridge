@@ -73,6 +73,9 @@ test('explicit manageBridge=false reports a disabled snapshot and refuses restar
       manageBridge: false,
       launchdLabel: 'com.example.orca-feishu-test-none',
       sweepSeconds: 20,
+      automationId: 'auto-test',
+      ownerChatId: 'oc_test',
+      ownerOpenId: 'ou_test',
       pathEnv: NO_LARK_PATH,
       homeDir: NO_LARK_HOME
     },
@@ -148,6 +151,9 @@ test('missing manageBridge setting defaults to managed and starts a harmless bri
     settings: {
       botHome,
       launchdLabel: 'com.example.orca-feishu-test-none',
+      automationId: 'auto-test',
+      ownerChatId: 'oc_test',
+      ownerOpenId: 'ou_test',
       pathEnv: NO_LARK_PATH,
       homeDir: NO_LARK_HOME
     }
@@ -168,7 +174,7 @@ test('missing manageBridge setting defaults to managed and starts a harmless bri
     assert.equal(snapshot.runtime.lastExit, null)
     assert.equal(snapshot.settings.debounceSeconds, 5)
     assert.equal(snapshot.settings.sweepSeconds, 20)
-    assert.equal(snapshot.settings.automationId, 'bfddeffe-45c8-4107-97ab-09f6b9ebf351')
+    assert.equal(snapshot.settings.automationId, 'auto-test')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -185,6 +191,9 @@ test('reports missing files gracefully', async () => {
       botHome,
       manageBridge: false,
       launchdLabel: 'com.example.orca-feishu-test-none',
+      automationId: 'auto-test',
+      ownerChatId: 'oc_test',
+      ownerOpenId: 'ou_test',
       pathEnv: NO_LARK_PATH,
       homeDir: NO_LARK_HOME
     }
@@ -242,7 +251,7 @@ test('fetches chat history via lark-cli, keeps old data on failure and supports 
             msg_type: 'post',
             deleted: false,
             parent_id: 'om_1',
-            sender: { name: '小智的助理', sender_type: 'app' }
+            sender: { name: '测试机器人', sender_type: 'app' }
           },
           {
             message_id: 'om_3',
@@ -264,6 +273,8 @@ test('fetches chat history via lark-cli, keeps old data on failure and supports 
       manageBridge: false,
       launchdLabel: 'com.example.orca-feishu-test-none',
       ownerChatId: 'oc_worker_chat',
+      ownerOpenId: 'ou_worker',
+      automationId: 'auto-test',
       pathEnv: binDir,
       homeDir
     }
@@ -349,6 +360,239 @@ test('fetches chat history via lark-cli, keeps old data on failure and supports 
   }
 })
 
+test('auto-detects settings from bot home, topics, bridge-config and orca automation list', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-detect-'))
+  const homeDir = path.join(root, 'home')
+  const botHome = path.join(homeDir, '.orca', 'bots', 'demo')
+  const binDir = path.join(root, 'bin')
+  await fs.mkdir(path.join(botHome, 'scripts'), { recursive: true })
+  await fs.mkdir(path.join(botHome, 'feishu'), { recursive: true })
+  await fs.mkdir(path.join(botHome, 'logs'), { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.writeFile(path.join(botHome, 'scripts', 'feishu_bridge.py'), 'import time\ntime.sleep(60)\n', 'utf8')
+  await fs.writeFile(
+    path.join(botHome, 'feishu', 'topics.json'),
+    JSON.stringify({ version: 1, topics: [{ slug: 'demo', feishu_chat_ids: ['oc_auto_chat'] }] }),
+    'utf8'
+  )
+  await fs.writeFile(
+    path.join(botHome, 'feishu', 'bridge-config.json'),
+    JSON.stringify({ ownerOpenId: 'ou_auto_owner' }),
+    'utf8'
+  )
+  const orcaScript = [
+    '#!/bin/sh',
+    'if [ "$1" = "automations" ]; then',
+    `  printf '%s' '{"ok":true,"result":{"automations":[{"id":"auto-detected-id","name":"飞书消息处理"}]}}'`,
+    '  exit 0',
+    'fi',
+    'exit 1'
+  ].join('\n')
+  await fs.writeFile(path.join(binDir, 'orca'), orcaScript, 'utf8')
+  await fs.chmod(path.join(binDir, 'orca'), 0o755)
+  const host = mockHost({
+    capabilities: [...CAPS],
+    settings: { manageBridge: false, homeDir, pathEnv: binDir }
+  })
+  const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
+  try {
+    const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+    assert.equal(snapshot.settings.botHome, botHome)
+    assert.equal(snapshot.settings.ownerChatId, 'oc_auto_chat')
+    assert.equal(snapshot.settings.ownerOpenId, 'ou_auto_owner')
+    assert.equal(snapshot.settings.automationId, 'auto-detected-id')
+    assert.equal(snapshot.settings.scriptPath, path.join(botHome, 'scripts', 'feishu_bridge.py'))
+    assert.equal(snapshot.settings.resolution.botHome, 'detected')
+    assert.equal(snapshot.settings.resolution.ownerChatId, 'topics')
+    assert.equal(snapshot.settings.resolution.ownerOpenId, 'bridge-config')
+    assert.equal(snapshot.settings.resolution.automationId, 'detected')
+    assert.equal(snapshot.settings.resolution.homeDir, 'setting')
+    assert.equal(snapshot.settings.resolution.pathEnv, 'setting')
+    assert.equal(snapshot.runtime.state, 'disabled')
+    assert.ok(worker.logs.some((line) => line.includes('settings resolved') && line.includes(botHome)))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('shows an unconfigured state instead of spawning when botHome cannot be detected', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-nobot-'))
+  const homeDir = path.join(root, 'home')
+  const binDir = path.join(root, 'bin')
+  await fs.mkdir(homeDir, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  const host = mockHost({
+    capabilities: [...CAPS],
+    settings: {
+      manageBridge: true,
+      homeDir,
+      pathEnv: binDir,
+      automationId: 'auto-test',
+      ownerChatId: 'oc_test',
+      ownerOpenId: 'ou_test'
+    }
+  })
+  const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
+  try {
+    await waitFor(async () => {
+      const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+      return snapshot.runtime.state === 'blocked'
+    })
+    const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+    assert.equal(snapshot.runtime.blockedReason, 'config')
+    assert.equal(snapshot.settings.botHome, '')
+    assert.equal(snapshot.settings.scriptPath, '')
+    assert.equal(snapshot.settings.resolution.botHome, 'missing')
+    assert.ok(snapshot.settings.resolution.botHomeError?.includes('botHome'))
+    assert.equal(snapshot.log.exists, false)
+    const refused: RestartResult = await worker.request('bridge.restart')
+    assert.equal(refused.ok, false)
+    assert.equal(refused.reason, 'config')
+    const statusText = await worker.command('feishu-bridge.show-status')
+    assert.ok((statusText as string).includes('未配置'))
+    const barCalls = host.calls
+      .filter((call) => call.method === 'statusBar.update')
+      .map((call) => call.params as { text: string; tone: string })
+    const lastBar = barCalls[barCalls.length - 1]
+    assert.equal(lastBar.text, '飞书: 未配置')
+    assert.equal(lastBar.tone, 'warning')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('downloads and thumbnails chat images, caches them and keeps fallbacks on failure', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-'))
+  const botHome = await makeBotHome()
+  const binDir = path.join(root, 'bin')
+  const homeDir = path.join(root, 'home')
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(homeDir, { recursive: true })
+  const pngFile = path.join(root, 'tiny.png')
+  await fs.writeFile(
+    pngFile,
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
+      'base64'
+    )
+  )
+  const responseFile = path.join(root, 'response.json')
+  const argsFile = path.join(root, 'args.txt')
+  const downloadArgsFile = path.join(root, 'download-args.txt')
+  const downloadCountFile = path.join(root, 'download-count.txt')
+  const script = [
+    '#!/bin/sh',
+    'case " $* " in',
+    '  *" +messages-resources-download "*)',
+    `    printf '%s\\n' "$@" >> '${downloadArgsFile}'`,
+    `    printf 'x\\n' >> '${downloadCountFile}'`,
+    '    key=""',
+    '    out=""',
+    '    prev=""',
+    '    for a in "$@"; do',
+    '      if [ "$prev" = "--file-key" ]; then key="$a"; fi',
+    '      if [ "$prev" = "--output" ]; then out="$a"; fi',
+    '      prev="$a"',
+    '    done',
+    '    case "$key" in *bad*) exit 1 ;; esac',
+    `    /bin/cp '${pngFile}' "$out" || exit 1`,
+    `    printf '%s' '{"ok":true,"data":{}}'`,
+    '    exit 0',
+    '    ;;',
+    'esac',
+    `printf '%s\\n' "$@" > '${argsFile}'`,
+    `/bin/cat '${responseFile}'`
+  ].join('\n')
+  await fs.writeFile(path.join(binDir, 'lark-cli'), script, 'utf8')
+  await fs.chmod(path.join(binDir, 'lark-cli'), 0o755)
+  await fs.writeFile(
+    responseFile,
+    JSON.stringify({
+      ok: true,
+      data: {
+        messages: [
+          {
+            message_id: 'om_bad',
+            create_time: '2026-12-19 21:21',
+            content: '[Image: img_v3_0218h_bad_key_123456]',
+            msg_type: 'image',
+            deleted: false,
+            sender: { name: '测试机器人', sender_type: 'app' }
+          },
+          {
+            message_id: 'om_post',
+            create_time: '2026-12-19 21:20',
+            content: '![Image](img_v3_0218h_good_key_123456)\n这个图片展示不了也',
+            msg_type: 'post',
+            deleted: false,
+            sender: { name: '主人', sender_type: 'user' }
+          }
+        ]
+      }
+    }),
+    'utf8'
+  )
+  const host = mockHost({
+    capabilities: [...CAPS],
+    settings: {
+      botHome,
+      manageBridge: false,
+      launchdLabel: 'com.example.orca-feishu-test-none',
+      ownerChatId: 'oc_image_chat',
+      ownerOpenId: 'ou_worker',
+      automationId: 'auto-test',
+      pathEnv: binDir,
+      homeDir
+    }
+  })
+  const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
+  try {
+    await waitFor(async () => {
+      const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+      return snapshot.chat.fetchedAt !== null && snapshot.chat.messages.some((m) => m.messageId === 'om_post')
+    })
+    const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+    assert.equal(snapshot.chat.error, null)
+    const post = snapshot.chat.messages.find((m) => m.messageId === 'om_post')
+    const bad = snapshot.chat.messages.find((m) => m.messageId === 'om_bad')
+    assert.ok(post && bad)
+    assert.equal(post.text, '这个图片展示不了也')
+    assert.equal(post.images.length, 1)
+    assert.equal(post.images[0].fileKey, 'img_v3_0218h_good_key_123456')
+    assert.ok(post.images[0].dataUri?.startsWith('data:image/jpeg;base64,'))
+    assert.equal(post.images[0].note, null)
+    assert.equal(bad.text, '')
+    assert.equal(bad.images.length, 1)
+    assert.equal(bad.images[0].dataUri, null)
+    assert.equal(bad.images[0].note, '下载失败')
+
+    const downloadArgs = (await fs.readFile(downloadArgsFile, 'utf8')).trim().split('\n')
+    assert.ok(downloadArgs.includes('--message-id'))
+    assert.ok(downloadArgs.includes('om_post'))
+    assert.ok(downloadArgs.includes('img_v3_0218h_good_key_123456'))
+    assert.ok(downloadArgs.includes('--type'))
+    assert.ok(downloadArgs.some((arg) => arg.startsWith('/tmp/orca-feishu-chat-')))
+    const downloadsAfterFirst = (await fs.readFile(downloadCountFile, 'utf8')).trim().split('\n').length
+
+    // Second refresh reuses the in-memory cache; no new lark-cli download calls.
+    await worker.request('bridge.status', { refreshChat: true })
+    const downloadsAfterSecond = (await fs.readFile(downloadCountFile, 'utf8')).trim().split('\n').length
+    assert.equal(downloadsAfterSecond, downloadsAfterFirst)
+    const logs = worker.logs.join('\n')
+    assert.ok(!logs.includes('data:image'))
+    assert.ok(!logs.includes('这个图片展示不了也'))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(botHome, { recursive: true, force: true })
+  }
+})
+
 test('deactivate is idempotent', async () => {
   const host = mockHost({
     capabilities: [...CAPS],
@@ -356,6 +600,9 @@ test('deactivate is idempotent', async () => {
       botHome: '/tmp/orca-feishu-nonexistent',
       manageBridge: false,
       launchdLabel: 'com.example.orca-feishu-test-none',
+      automationId: 'auto-test',
+      ownerChatId: 'oc_test',
+      ownerOpenId: 'ou_test',
       pathEnv: NO_LARK_PATH,
       homeDir: NO_LARK_HOME
     }

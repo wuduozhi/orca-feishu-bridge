@@ -95,8 +95,19 @@ function makeHarness(overrides: Partial<SupervisorDeps> = {}): FakeHarness {
   }
 }
 
+const TEST_BOT_HOME = '/tmp/orca-feishu-test-bot'
+
 function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
-  return { ...DEFAULT_SETTINGS, ...overrides }
+  return {
+    ...DEFAULT_SETTINGS,
+    botHome: TEST_BOT_HOME,
+    automationId: 'auto-test',
+    ownerChatId: 'oc_test',
+    ownerOpenId: 'ou_test',
+    homeDir: '/tmp',
+    pathEnv: '/usr/bin:/bin',
+    ...overrides
+  }
 }
 
 async function waitFor(condition: () => boolean, timeoutMs = 1500): Promise<void> {
@@ -133,6 +144,30 @@ test('disabled mode never spawns and observes launchd instead', async () => {
   }
 })
 
+test('blocks with config reason when botHome is unset and never spawns', async () => {
+  const harness = makeHarness()
+  const supervisor = new BridgeSupervisor({
+    settings: settings({ manageBridge: true, botHome: '' }),
+    deps: harness.deps,
+    onStatus: () => {}
+  })
+  try {
+    await supervisor.start()
+    await sleep(40)
+    assert.equal(harness.spawned.length, 0)
+    const status = supervisor.status()
+    assert.equal(status.state, 'blocked')
+    assert.equal(status.blockedReason, 'config')
+    assert.equal(status.pid, null)
+    const outcome = await supervisor.restart()
+    assert.equal(outcome.ok, false)
+    assert.equal(outcome.reason, 'config')
+    assert.equal(harness.spawned.length, 0)
+  } finally {
+    await supervisor.stop()
+  }
+})
+
 test('blocks while launchd is loaded, then spawns with the plist environment once it clears', async () => {
   const harness = makeHarness()
   harness.setLaunchd({ loaded: true, error: null })
@@ -154,19 +189,20 @@ test('blocks while launchd is loaded, then spawns with the plist environment onc
 
     const options = harness.spawnOptions[0]
     assert.equal(options.command, '/usr/bin/python3')
-    assert.deepEqual(options.args, ['-I', `${DEFAULT_SETTINGS.botHome}/scripts/feishu_bridge.py`])
-    assert.equal(options.cwd, DEFAULT_SETTINGS.botHome)
+    assert.deepEqual(options.args, ['-I', `${TEST_BOT_HOME}/scripts/feishu_bridge.py`])
+    assert.equal(options.cwd, TEST_BOT_HOME)
     assert.equal(options.detached, true)
-    assert.equal(options.outLog, `${DEFAULT_SETTINGS.botHome}/logs/feishu-bridge.out.log`)
-    assert.equal(options.errLog, `${DEFAULT_SETTINGS.botHome}/logs/feishu-bridge.err.log`)
+    assert.equal(options.outLog, `${TEST_BOT_HOME}/logs/feishu-bridge.out.log`)
+    assert.equal(options.errLog, `${TEST_BOT_HOME}/logs/feishu-bridge.err.log`)
     assert.deepEqual(options.env, {
-      FEISHU_AUTOMATION_ID: DEFAULT_SETTINGS.automationId,
+      FEISHU_AUTOMATION_ID: 'auto-test',
       FEISHU_DEBOUNCE_SECONDS: String(DEFAULT_SETTINGS.debounceSeconds),
-      FEISHU_OWNER_CHAT_ID: DEFAULT_SETTINGS.ownerChatId,
+      FEISHU_OWNER_CHAT_ID: 'oc_test',
+      FEISHU_OWNER_OPEN_ID: 'ou_test',
       FEISHU_SWEEP_SECONDS: String(DEFAULT_SETTINGS.sweepSeconds),
-      HOME: DEFAULT_SETTINGS.homeDir,
+      HOME: '/tmp',
       ORCA_CLI_COMMAND: DEFAULT_SETTINGS.orcaCliCommand,
-      PATH: DEFAULT_SETTINGS.pathEnv
+      PATH: '/usr/bin:/bin'
     })
   } finally {
     await supervisor.stop()

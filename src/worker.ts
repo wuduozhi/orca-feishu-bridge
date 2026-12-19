@@ -1,7 +1,14 @@
-import type { OrcaWorkerApi } from 'orca/worker'
-import { CHAT_REFRESH_MS, emptyChatView, fetchChatView } from './chat'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { CHAT_REFRESH_MS, createChatImageCache, emptyChatView, fetchChatView, resolveChatImages, type ChatImageCache } from './chat'
 import { readBotFiles, readFileSignature } from './files'
-import type { BridgeChatView, BridgeExit, BridgeSnapshot, RestartResult } from './protocol'
+import type {
+  BridgeChatView,
+  BridgeExit,
+  BridgeSettingsResolution,
+  BridgeSnapshot,
+  RestartResult
+} from './protocol'
+import { resolutionFromSettings, resolveSettings, type ResolutionStorage } from './resolve'
 import { normalizeSettings, scriptPathFor, type BridgeSettings } from './settings'
 import { BridgeSupervisor, type RestartOutcome, type RuntimeStatus } from './supervisor'
 import { createRealDeps } from './system'
@@ -19,6 +26,8 @@ interface PersistedStats {
 
 interface WorkerContext {
   settings: BridgeSettings
+  rawSettings: BridgeSettings
+  resolution: BridgeSettingsResolution
   status: RuntimeStatus
   readonly supervisor: BridgeSupervisor
   readonly disposables: { dispose(): void }[]
@@ -30,6 +39,7 @@ interface WorkerContext {
   lastSavedStatsKey: string
   lastChatErrorLogged: string
   chat: BridgeChatView
+  chatImageCache: ChatImageCache
   chatInflight: Promise<BridgeChatView> | null
   ready: boolean
   stopped: boolean
@@ -84,9 +94,11 @@ function barView(
     tone = 'success'
     tooltip = `飞书桥运行中${pid !== null ? ` (pid ${pid})` : ''} · ${restarts}`
   } else if (status.state === 'blocked') {
-    text = '飞书: 冲突'
+    text = status.blockedReason === 'config' ? '飞书: 未配置' : '飞书: 冲突'
     tone = 'warning'
-    if (status.blockedReason === 'launchd') {
+    if (status.blockedReason === 'config') {
+      tooltip = '未配置 botHome（找不到唯一的桥脚本）；请在 Settings → Plugins → 飞书桥 填写 botHome'
+    } else if (status.blockedReason === 'launchd') {
       tooltip = loaded
         ? `launchd ${settings.launchdLabel} 正在运行；插件未启动自己的桥`
         : `无法确认 launchd 状态（${status.launchd.error ?? '未知错误'}）；插件未启动桥`
@@ -136,6 +148,7 @@ function stateLabel(snap: BridgeSnapshot): string {
   const rt = snap.runtime
   if (rt.state === 'running') return `在线（插件托管，pid ${rt.pid ?? '?'}）`
   if (rt.state === 'blocked') {
+    if (rt.blockedReason === 'config') return '未配置（找不到唯一的桥脚本；请在 Settings 填写 botHome）'
     if (rt.blockedReason === 'launchd') {
       return snap.launchd.loaded
         ? `未启动（launchd ${snap.launchd.label} 正在运行）`
@@ -191,12 +204,22 @@ export function formatStatusText(snap: BridgeSnapshot): string {
   return lines.join('\n')
 }
 
+function resolutionStorage(orca: OrcaWorkerApi): ResolutionStorage {
+  return {
+    get: (key) => orca.storage.get(key),
+    set: async (key, value) => {
+      await orca.storage.set(key, value as JsonValue)
+    }
+  }
+}
+
 /** Reads settings, runtime, files and builds the snapshot the panel and status command use. */
 export async function buildSnapshot(
   settings: BridgeSettings,
   status: RuntimeStatus,
   now: number = Date.now(),
-  chat: BridgeChatView | null = null
+  chat: BridgeChatView | null = null,
+  resolution: BridgeSettingsResolution | null = null
 ): Promise<BridgeSnapshot> {
   const files = await readBotFiles(settings, now)
   return {
@@ -207,12 +230,14 @@ export async function buildSnapshot(
       launchdLabel: settings.launchdLabel,
       automationId: settings.automationId,
       ownerChatId: settings.ownerChatId,
+      ownerOpenId: settings.ownerOpenId,
       debounceSeconds: settings.debounceSeconds,
       sweepSeconds: settings.sweepSeconds,
       orcaCliCommand: settings.orcaCliCommand,
       homeDir: settings.homeDir,
       pathEnv: settings.pathEnv,
-      scriptPath: scriptPathFor(settings.botHome)
+      scriptPath: scriptPathFor(settings.botHome),
+      resolution: resolution ?? resolutionFromSettings(settings)
     },
     runtime: {
       state: status.state,
@@ -243,7 +268,7 @@ function scheduleBroadcast(orca: OrcaWorkerApi, ctx: WorkerContext): void {
   ctx.broadcastTimer = setTimeout(() => {
     ctx.broadcastTimer = null
     if (ctx.stopped) return
-    void buildSnapshot(ctx.settings, ctx.supervisor.status(), Date.now(), ctx.chat)
+    void buildSnapshot(ctx.settings, ctx.supervisor.status(), Date.now(), ctx.chat, ctx.resolution)
       .then((snapshot) => {
         if (!ctx.stopped) orca.panels.post('bridge.changed', snapshot)
       })
@@ -260,17 +285,23 @@ function refreshChat(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<BridgeCha
   if (ctx.chatInflight) return ctx.chatInflight
   const settings = ctx.settings
   const promise = fetchChatView(settings, ctx.chat)
-    .then((view) => {
+    .then(async (view) => {
       if (ctx.stopped || ctx.settings !== settings) return view
-      ctx.chat = view
-      if (view.error !== null && view.error !== ctx.lastChatErrorLogged) {
-        ctx.lastChatErrorLogged = view.error
-        orca.log(`chat refresh failed: ${view.error}`)
-      } else if (view.error === null) {
+      let next = view
+      if (view.error === null) {
+        const messages = await resolveChatImages(settings, view.messages, ctx.chatImageCache)
+        if (ctx.stopped || ctx.settings !== settings) return view
+        next = { ...view, messages }
+      }
+      ctx.chat = next
+      if (next.error !== null && next.error !== ctx.lastChatErrorLogged) {
+        ctx.lastChatErrorLogged = next.error
+        orca.log(`chat refresh failed: ${next.error}`)
+      } else if (next.error === null) {
         ctx.lastChatErrorLogged = ''
       }
       scheduleBroadcast(orca, ctx)
-      return view
+      return next
     })
     .catch((err) => {
       if (!ctx.stopped) orca.log(`chat refresh error: ${errorMessage(err)}`)
@@ -325,16 +356,29 @@ function persistStats(orca: OrcaWorkerApi, ctx: WorkerContext): void {
 async function handleSettingsChange(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<void> {
   if (ctx.stopped || !ctx.ready) return
   try {
-    const next = normalizeSettings(await orca.settings.get())
-    if (JSON.stringify(next) === JSON.stringify(ctx.settings)) return
+    const rawNext = normalizeSettings(await orca.settings.get())
+    if (JSON.stringify(rawNext) === JSON.stringify(ctx.rawSettings)) return
+    ctx.rawSettings = rawNext
+    const resolved = await resolveSettings(rawNext, { env: process.env, storage: resolutionStorage(orca) })
+    if (ctx.stopped) return
+    const next = resolved.settings
+    const resolution = resolved.resolution
+    if (
+      JSON.stringify(next) === JSON.stringify(ctx.settings) &&
+      JSON.stringify(resolution) === JSON.stringify(ctx.resolution)
+    ) {
+      return
+    }
     orca.log('settings changed; reconciling bridge supervisor')
     const chatAffected =
       next.ownerChatId !== ctx.settings.ownerChatId ||
       next.pathEnv !== ctx.settings.pathEnv ||
       next.homeDir !== ctx.settings.homeDir
     ctx.settings = next
+    ctx.resolution = resolution
     if (chatAffected) {
       ctx.chat = emptyChatView(next.ownerChatId)
+      ctx.chatImageCache = createChatImageCache()
       ctx.chatInflight = null
       ctx.lastChatErrorLogged = ''
     }
@@ -350,7 +394,15 @@ async function handleSettingsChange(orca: OrcaWorkerApi, ctx: WorkerContext): Pr
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const settings = normalizeSettings(await orca.settings.get())
+  const rawSettings = normalizeSettings(await orca.settings.get())
+  const storage = resolutionStorage(orca)
+  const resolved = await resolveSettings(rawSettings, { env: process.env, storage })
+  const settings = resolved.settings
+  orca.log(
+    `feishu-bridge settings resolved: botHome=${settings.botHome || '(unset)'} (${resolved.resolution.botHome}), ` +
+      `ownerChatId=${resolved.resolution.ownerChatId}, ownerOpenId=${resolved.resolution.ownerOpenId}, ` +
+      `automationId=${resolved.resolution.automationId}, homeDir=${resolved.resolution.homeDir}, pathEnv=${resolved.resolution.pathEnv}`
+  )
 
   let stats: PersistedStats = { restarts: 0, lastExit: null }
   try {
@@ -377,6 +429,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   ctx = {
     settings,
+    rawSettings,
+    resolution: resolved.resolution,
     status: supervisor.status(),
     supervisor,
     disposables: [],
@@ -388,6 +442,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     lastSavedStatsKey: statsKey(stats),
     lastChatErrorLogged: '',
     chat: emptyChatView(settings.ownerChatId),
+    chatImageCache: createChatImageCache(),
     chatInflight: null,
     ready: false,
     stopped: false
@@ -400,17 +455,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (input && (input as { refreshChat?: unknown }).refreshChat === true) {
         await refreshChat(orca, current)
       }
-      return buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat)
+      return buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat, current.resolution)
     }),
     orca.panels.handle('bridge.restart', async (): Promise<RestartResult> => {
       const outcome: RestartOutcome = await current.supervisor.restart()
       current.status = current.supervisor.status()
       await updateStatusBar(orca, current)
-      const snapshot = await buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat)
+      const snapshot = await buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat, current.resolution)
       return { ...outcome, snapshot }
     }),
     orca.commands.register('feishu-bridge.show-status', async () => {
-      const snapshot = await buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat)
+      const snapshot = await buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat, current.resolution)
       return formatStatusText(snapshot)
     }),
     orca.commands.register('feishu-bridge.restart', async () => {

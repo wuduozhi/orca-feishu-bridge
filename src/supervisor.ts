@@ -66,14 +66,14 @@ export interface RuntimeStatus {
   lastExit: BridgeExit | null
   nextRestartAt: number | null
   lastError: string | null
-  blockedReason: 'launchd' | 'other-process' | null
+  blockedReason: 'launchd' | 'other-process' | 'config' | null
   launchd: LaunchdStatus
   externalPid: number | null
 }
 
 export interface RestartOutcome {
   ok: boolean
-  reason: 'disabled' | 'launchd' | 'other-process' | 'spawn-failed' | null
+  reason: 'disabled' | 'config' | 'launchd' | 'other-process' | 'spawn-failed' | null
   message: string
 }
 
@@ -134,7 +134,7 @@ export class BridgeSupervisor {
   private lastExit: BridgeExit | null
   private nextRestartAt: number | null = null
   private lastError: string | null = null
-  private blockedReason: 'launchd' | 'other-process' | null = null
+  private blockedReason: 'launchd' | 'other-process' | 'config' | null = null
   private launchd: LaunchdStatus
   private externalPid: number | null = null
   private state: BridgeRuntimeState = 'disabled'
@@ -233,6 +233,18 @@ export class BridgeSupervisor {
           ok: false,
           reason: 'disabled',
           message: '管理开关 manageBridge 已关闭；插件不会启动或重启桥（由 launchd 托管的桥不受影响）。'
+        }
+      }
+      if (!this.settings.botHome) {
+        this.cancelRestartTimer()
+        if (this.child) await this.stopChild()
+        this.state = 'blocked'
+        this.blockedReason = 'config'
+        this.emit()
+        return {
+          ok: false,
+          reason: 'config',
+          message: '未配置 botHome（找不到唯一的桥脚本）；请在 Settings → Plugins → 飞书桥 中填写 botHome。'
         }
       }
       const probe = await this.probe()
@@ -339,6 +351,15 @@ export class BridgeSupervisor {
       if (this.child) await this.stopChild()
       this.blockedReason = null
       this.state = 'disabled'
+      this.emit()
+      return
+    }
+
+    if (!this.settings.botHome) {
+      if (this.child) await this.stopChild()
+      this.cancelRestartTimer()
+      this.blockedReason = 'config'
+      this.state = 'blocked'
       this.emit()
       return
     }

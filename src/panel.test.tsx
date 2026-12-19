@@ -48,7 +48,7 @@ test('renders collapsible sections with one-line summaries and folds the log tai
   assert.ok(tree.includes('96 B · 更新于'))
   assert.ok(tree.includes('正常 · last_check 4 秒前'))
   assert.ok(tree.includes('共 3 个 · 活跃 2 · 归档 1'))
-  assert.ok(tree.includes('4 条 · 更新于'))
+  assert.ok(tree.includes('5 条 · 更新于'))
 
   // Clicking a header toggles the section (Collapsible is keyboard-accessible via its button).
   await view.toggle({ type: 'Collapsible', label: '桥日志尾部' })
@@ -238,7 +238,8 @@ test('chat section refreshes manually and keeps old messages on error', async ()
           sender: 'bot',
           kind: 'text',
           text: '手动刷新后的最新回复',
-          isReply: false
+          isReply: false,
+          images: []
         }
       ]
     }
@@ -298,4 +299,91 @@ test('chat section shows a loading line before the first fetch and folds on togg
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
+})
+
+
+test('renders chat image thumbnails, fallbacks and text alongside images', async () => {
+  const host = mockHost({
+    requests: {
+      'bridge.status': () => makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
+    }
+  })
+  const view = await mount(panel, { host })
+  const tree = dump(view)
+  assert.ok(tree.includes('"type":"Markdown"'))
+  assert.ok(tree.includes('data:image/png;base64,'))
+  assert.ok(tree.includes('[图片：下载失败]'))
+  assert.ok(tree.includes('帮我看看今天飞书桥有没有漏消息'))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+
+  const host2 = mockHost({
+    requests: {
+      'bridge.status': () =>
+        makeSnapshot({
+          state: 'running',
+          manageBridge: true,
+          pid: 12345,
+          chat: {
+            messages: [
+              {
+                messageId: 'om_mixed',
+                time: '2026-12-19 21:30',
+                sender: 'owner',
+                kind: 'post',
+                text: '这个图片展示不了也',
+                isReply: false,
+                images: [
+                  {
+                    messageId: 'om_mixed',
+                    fileKey: 'img_v3_mixed_123456',
+                    dataUri: 'data:image/png;base64,AAAA',
+                    note: null
+                  }
+                ]
+              }
+            ]
+          }
+        })
+    }
+  })
+  const view2 = await mount(panel, { host: host2 })
+  const mixed = dump(view2)
+  assert.ok(mixed.includes('这个图片展示不了也'))
+  assert.ok(mixed.includes('data:image/png;base64,AAAA'))
+  assert.deepEqual(view2.errors, [])
+  await view2.unmount()
+})
+
+test('shows resolved setting sources and the unconfigured botHome state', async () => {
+  const host = mockHost({
+    requests: {
+      'bridge.status': () => makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
+    }
+  })
+  const view = await mount(panel, { host })
+  const tree = dump(view)
+  assert.ok(tree.includes('topics.json'))
+  assert.ok(tree.includes('bridge-config.json'))
+  assert.ok(tree.includes('自动检测'))
+  assert.ok(tree.includes('ownerChatId'))
+  assert.ok(tree.includes('ownerOpenId'))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+
+  const missingHost = mockHost({
+    requests: {
+      'bridge.status': () =>
+        makeSnapshot({ state: 'blocked', manageBridge: true, pid: null, botHome: '', blockedReason: 'config' })
+    }
+  })
+  const missingView = await mount(panel, { host: missingHost })
+  const missingTree = dump(missingView)
+  assert.ok(missingTree.includes('未配置'))
+  assert.ok(missingTree.includes('未设置 botHome'))
+  assert.ok(missingTree.includes('Settings'))
+  assert.ok(missingTree.includes('"disabled":true'))
+  assert.deepEqual(missingView.errors, [])
+  assert.deepEqual(missingView.refusals, [])
+  await missingView.unmount()
 })

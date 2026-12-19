@@ -1,4 +1,10 @@
-import type { BridgeChatView, BridgeExit, BridgeRuntimeState, BridgeSnapshot } from './protocol'
+import type {
+  BridgeChatView,
+  BridgeExit,
+  BridgeRuntimeState,
+  BridgeSettingsResolution,
+  BridgeSnapshot
+} from './protocol'
 
 export interface SnapshotOptions {
   now?: number
@@ -8,16 +14,24 @@ export interface SnapshotOptions {
   manageBridge?: boolean
   launchdLoaded?: boolean
   launchdError?: string | null
-  blockedReason?: 'launchd' | 'other-process' | null
+  blockedReason?: 'launchd' | 'other-process' | 'config' | null
   externalPid?: number | null
   lastExit?: BridgeExit | null
   lastError?: string | null
   nextRestartAt?: number | null
   botHome?: string
+  ownerChatId?: string
+  ownerOpenId?: string
+  automationId?: string
+  resolution?: Partial<BridgeSettingsResolution>
   chat?: Partial<BridgeChatView>
 }
 
 export const FIXTURE_NOW = 1_797_687_000_000 // 2026-12-19 21:30:00 +08:00
+
+/** 1x1 transparent PNG used only by fixtures/check scenarios to exercise inline image rendering. */
+export const FIXTURE_TINY_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII='
 
 const DEFAULT_CHAT_MESSAGES = [
   {
@@ -26,7 +40,8 @@ const DEFAULT_CHAT_MESSAGES = [
     sender: 'owner',
     kind: 'text' as const,
     text: '帮我看看今天飞书桥有没有漏消息',
-    isReply: false
+    isReply: false,
+    images: []
   },
   {
     messageId: 'om_chat_002',
@@ -34,7 +49,8 @@ const DEFAULT_CHAT_MESSAGES = [
     sender: 'bot',
     kind: 'post' as const,
     text: '补漏线程上次检查在 4 秒前，最近没有发现遗漏。',
-    isReply: true
+    isReply: true,
+    images: []
   },
   {
     messageId: 'om_chat_003',
@@ -42,23 +58,65 @@ const DEFAULT_CHAT_MESSAGES = [
     sender: 'owner',
     kind: 'text' as const,
     text: '好的，谢谢',
-    isReply: false
+    isReply: false,
+    images: []
   },
   {
     messageId: 'om_chat_004',
     time: '2026-12-19 21:25',
     sender: 'bot',
     kind: 'other' as const,
-    text: '[image]',
-    isReply: false
+    text: '',
+    isReply: false,
+    images: [
+      {
+        messageId: 'om_chat_004',
+        fileKey: 'img_v3_fixture_available',
+        dataUri: FIXTURE_TINY_PNG,
+        note: null
+      }
+    ]
+  },
+  {
+    messageId: 'om_chat_005',
+    time: '2026-12-19 21:26',
+    sender: 'owner',
+    kind: 'other' as const,
+    text: '',
+    isReply: false,
+    images: [
+      {
+        messageId: 'om_chat_005',
+        fileKey: 'img_v3_fixture_unavailable',
+        dataUri: null,
+        note: '下载失败'
+      }
+    ]
   }
 ]
 
 /** Deterministic snapshot for panel tests and `orca plugin check` scenarios. */
 export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
   const now = options.now ?? FIXTURE_NOW
-  const botHome = options.botHome ?? '/Users/wdz/.orca/bots/github'
+  const botHome = options.botHome ?? '/Users/example/.orca/bots/my-bot'
   const manageBridge = options.manageBridge ?? true
+  const ownerChatId = options.ownerChatId ?? 'oc_example_chat'
+  const ownerOpenId = options.ownerOpenId ?? 'ou_example_owner'
+  const automationId = options.automationId ?? '00000000-0000-0000-0000-000000000000'
+  const resolution: BridgeSettingsResolution = {
+    botHome: botHome ? 'detected' : 'missing',
+    ownerChatId: ownerChatId ? 'topics' : 'missing',
+    ownerOpenId: ownerOpenId ? 'bridge-config' : 'missing',
+    automationId: automationId ? 'detected' : 'missing',
+    homeDir: 'environment',
+    pathEnv: 'environment',
+    botHomeError: botHome
+      ? null
+      : '未设置 botHome，且未在 ~/.orca/bots/*/scripts/feishu_bridge.py 找到桥脚本；请在 Settings 中填写 botHome。',
+    ownerOpenIdError: null,
+    automationIdError: null,
+    ...options.resolution
+  }
   const state = options.state ?? (manageBridge ? 'running' : 'disabled')
   const launchdLoaded = options.launchdLoaded ?? false
   const pid = options.pid === undefined ? (state === 'running' ? 12345 : null) : options.pid
@@ -67,15 +125,17 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
     settings: {
       botHome,
       manageBridge,
-      launchdLabel: 'com.xiaozhi.feishu-bridge',
-      automationId: 'bfddeffe-45c8-4107-97ab-09f6b9ebf351',
-      ownerChatId: 'oc_cfd5693fa6af5ee498bc1c1fc73a7674',
+      launchdLabel: '',
+      automationId,
+      ownerChatId,
+      ownerOpenId,
       debounceSeconds: 5,
       sweepSeconds: 20,
-      orcaCliCommand: '/usr/local/bin/orca',
-      homeDir: '/Users/wdz',
+      orcaCliCommand: 'orca',
+      homeDir: '/Users/example',
       pathEnv: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-      scriptPath: `${botHome}/scripts/feishu_bridge.py`
+      scriptPath: botHome ? `${botHome}/scripts/feishu_bridge.py` : '',
+      resolution
     },
     runtime: {
       state,
@@ -88,7 +148,7 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
       blockedReason: options.blockedReason ?? null
     },
     launchd: {
-      label: 'com.xiaozhi.feishu-bridge',
+      label: 'com.example.feishu-bridge',
       loaded: launchdLoaded,
       checkedAt: now,
       error: options.launchdError ?? null
@@ -129,7 +189,7 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
       error: null
     },
     chat: {
-      chatId: 'oc_cfd5693fa6af5ee498bc1c1fc73a7674',
+      chatId: ownerChatId,
       fetchedAt: now - 3000,
       messages: DEFAULT_CHAT_MESSAGES,
       error: null,

@@ -3,9 +3,14 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
+  CHAT_IMAGE_MAX_BYTES,
+  CHAT_IMAGE_TOTAL_DATA_CHARS,
+  CHAT_MAX_IMAGES,
   CHAT_MAX_MESSAGES,
   CHAT_TEXT_MAX_CHARS,
   ChatError,
+  createChatImageCache,
+  extractImageKeys,
   fetchChatView,
   larkCliArgs,
   larkCliEnv,
@@ -13,9 +18,10 @@ import {
   normalizeChatMessages,
   normalizeChatSender,
   parseChatMessagesResponse,
+  resolveChatImages,
   runLarkCli
 } from './chat'
-import type { BridgeChatView } from './protocol'
+import type { BridgeChatMessage, BridgeChatView } from './protocol'
 import { DEFAULT_SETTINGS, type BridgeSettings } from './settings'
 
 function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
@@ -46,7 +52,7 @@ test('larkCliArgs and larkCliEnv use the verified command shape and settings PAT
 
 test('normalizes sender types, kinds and readable text', () => {
   assert.equal(normalizeChatSender({ sender_type: 'user', name: '主人' }), 'owner')
-  assert.equal(normalizeChatSender({ sender_type: 'app', name: '小智的助理' }), 'bot')
+  assert.equal(normalizeChatSender({ sender_type: 'app', name: '测试机器人' }), 'bot')
   assert.equal(normalizeChatSender({ sender_type: 'bot', name: 'Bot' }), 'bot')
   assert.equal(normalizeChatSender({ sender_type: 'anonymous', name: '访客' }), '访客')
   assert.equal(normalizeChatSender(null), 'unknown')
@@ -72,7 +78,7 @@ test('normalizes sender types, kinds and readable text', () => {
       deleted: false,
       content: '**回复**\n详情',
       parent_id: 'om_1',
-      sender: { name: '小智的助理', sender_type: 'app' }
+      sender: { name: '测试机器人', sender_type: 'app' }
     },
     {
       message_id: 'om_deleted',
@@ -185,7 +191,8 @@ test('fetchChatView keeps previous data on failure and never exposes raw errors'
         sender: 'owner',
         kind: 'text',
         text: 'old message',
-        isReply: false
+        isReply: false,
+        images: []
       }
     ],
     error: null
@@ -294,5 +301,205 @@ test('runLarkCli resolves lark-cli from settings PATH with settings HOME and pas
     assert.deepEqual(missing.messages, [])
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('extracts image keys from post markers, image messages and JSON, stripping markers from text', () => {
+  assert.deepEqual(
+    extractImageKeys(
+      '![Image](img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g)\n这个图片展示不了也',
+      'post'
+    ),
+    ['img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g']
+  )
+  assert.deepEqual(extractImageKeys('[Image: img_v3_0218h_6fed585d-3050-4a6d-8359-3c1e40cfb19g]', 'image'), [
+    'img_v3_0218h_6fed585d-3050-4a6d-8359-3c1e40cfb19g'
+  ])
+  assert.deepEqual(extractImageKeys('{"image_key":"img_v3_0218h_test_json_key_123"}', 'image'), [
+    'img_v3_0218h_test_json_key_123'
+  ])
+  // Ordinary prose mentioning a truncated `img_v3_…` token must not trigger a download.
+  assert.deepEqual(extractImageKeys('聊天记录里图片消息现在只显示成一串 `img_v3_…` 文字', 'post'), [])
+  assert.deepEqual(extractImageKeys('![Image](img_v3_…)\n看这张', 'text'), [])
+})
+
+test('normalizes image messages and mixed post messages keeping text', () => {
+  const messages = normalizeChatMessages([
+    {
+      message_id: 'om_post',
+      create_time: '2026-12-19 21:20',
+      msg_type: 'post',
+      deleted: false,
+      content: '![Image](img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g)\n这个图片展示不了也',
+      sender: { sender_type: 'user' }
+    },
+    {
+      message_id: 'om_image',
+      create_time: '2026-12-19 21:21',
+      msg_type: 'image',
+      deleted: false,
+      content: '[Image: img_v3_0218h_6fed585d-3050-4a6d-8359-3c1e40cfb19g]',
+      sender: { sender_type: 'app' }
+    },
+    {
+      message_id: 'om_json_image',
+      create_time: '2026-12-19 21:22',
+      msg_type: 'image',
+      deleted: false,
+      content: '{"image_key":"img_v3_0218h_test_json_key_123"}',
+      sender: { sender_type: 'app' }
+    }
+  ])
+  assert.equal(messages[0].text, '这个图片展示不了也')
+  assert.equal(messages[0].images.length, 1)
+  assert.equal(messages[0].images[0].fileKey, 'img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g')
+  assert.equal(messages[0].images[0].dataUri, null)
+  assert.equal(messages[1].text, '')
+  assert.equal(messages[1].images[0].fileKey, 'img_v3_0218h_6fed585d-3050-4a6d-8359-3c1e40cfb19g')
+  assert.equal(messages[2].text, '')
+  assert.equal(messages[2].images[0].fileKey, 'img_v3_0218h_test_json_key_123')
+})
+
+function imageMessage(
+  messageId: string,
+  fileKeys: string[],
+  time = '2026-12-19 21:20'
+): BridgeChatMessage {
+  return {
+    messageId,
+    time,
+    sender: 'owner',
+    kind: 'other',
+    text: '',
+    isReply: false,
+    images: fileKeys.map((fileKey) => ({ messageId, fileKey, dataUri: null, note: null }))
+  }
+}
+
+test('resolveChatImages caches thumbnails, respects count/byte budgets and retries failures', async () => {
+  const cache = createChatImageCache()
+  let now = 1000
+  let loads = 0
+  const deps = {
+    now: () => now,
+    loadImage: async (_settings: BridgeSettings, messageId: string, fileKey: string) => {
+      loads += 1
+      if (fileKey.includes('bad')) {
+        return { dataUri: null, bytes: 0, note: '下载失败', fetchedAt: now }
+      }
+      return { dataUri: `data:image/jpeg;base64,${fileKey}`, bytes: 10, note: null, fetchedAt: now }
+    }
+  }
+  const okSettings = settings()
+  const first = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
+  assert.equal(first[0].images[0].dataUri, 'data:image/jpeg;base64,good_key_123456')
+  assert.equal(loads, 1)
+
+  // Cache hit: no new load, even for manual/periodic refreshes.
+  now = 2000
+  const second = await resolveChatImages(okSettings, [imageMessage('om_1', ['good_key_123456'])], cache, deps)
+  assert.equal(second[0].images[0].dataUri, 'data:image/jpeg;base64,good_key_123456')
+  assert.equal(loads, 1)
+
+  // Failures are cached for CHAT_IMAGE_RETRY_MS and then retried.
+  const failed = await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+  assert.equal(failed[0].images[0].dataUri, null)
+  assert.equal(failed[0].images[0].note, '下载失败')
+  assert.equal(loads, 2)
+  await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+  assert.equal(loads, 2)
+  now += 61_000
+  await resolveChatImages(okSettings, [imageMessage('om_bad', ['bad_key_123456'])], cache, deps)
+  assert.equal(loads, 3)
+
+  // Only the newest CHAT_MAX_IMAGES images are considered.
+  const many: BridgeChatMessage[] = []
+  for (let i = 0; i < 8; i += 1) many.push(imageMessage(`om_many_${i}`, [`key_${i}_123456`], `2026-12-19 21:${10 + i}`))
+  loads = 0
+  const limited = await resolveChatImages(okSettings, many, createChatImageCache(), { ...deps, now: () => 10_000 })
+  assert.equal(loads, CHAT_MAX_IMAGES)
+  // Oldest two (om_many_0/1) weren't considered; newest six got thumbnails.
+  assert.equal(limited[0].images[0].dataUri, null)
+  assert.equal(limited[1].images[0].dataUri, null)
+  assert.ok(limited[7].images[0].dataUri?.startsWith('data:image/jpeg;base64,'))
+
+  // Total base64 budget: newest wins, earlier oversized entries fall back with a note.
+  const big = 'x'.repeat(Math.floor(CHAT_IMAGE_TOTAL_DATA_CHARS / 2) + 1000)
+  const budgetCache = createChatImageCache()
+  const budgetSettings = settings()
+  const budgetMessages = [
+    imageMessage('om_old', ['old_key_123456'], '2026-12-19 21:00'),
+    imageMessage('om_new', ['new_key_123456'], '2026-12-19 21:01')
+  ]
+  const budgeted = await resolveChatImages(budgetSettings, budgetMessages, budgetCache, {
+    now: () => 5000,
+    loadImage: async (_s, messageId, fileKey) => ({
+      dataUri: `data:image/jpeg;base64,${messageId === 'om_new' ? big : big}`,
+      bytes: big.length,
+      note: null,
+      fetchedAt: 5000
+    })
+  })
+  assert.equal(budgeted[0].images[0].dataUri, null)
+  assert.ok(budgeted[0].images[0].note?.includes('总大小超限'))
+  assert.ok(budgeted[1].images[0].dataUri)
+})
+
+test('loadChatImage downloads to /tmp, runs sips, returns a data URI and removes temp files', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-chatimg-unit-'))
+  try {
+    const cache = createChatImageCache()
+    let sipsCalls = 0
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])
+    const resolved = await resolveChatImages(settings({ ownerChatId: 'oc_x' }), [imageMessage('om_1', ['key_good_123456'])], cache, {
+      tmpRoot,
+      now: () => 42,
+      run: async (args) => {
+        const outIndex = args.indexOf('--output')
+        assert.ok(outIndex > 0)
+        const outPath = args[outIndex + 1]
+        assert.ok(outPath.startsWith(tmpRoot))
+        assert.ok(args.includes('+messages-resources-download'))
+        await fs.writeFile(outPath, Buffer.from([1, 2, 3]))
+        return JSON.stringify({ ok: true, data: { saved_path: outPath } })
+      },
+      runSips: async (command, args) => {
+        sipsCalls += 1
+        assert.equal(command, '/usr/bin/sips')
+        assert.ok(args.includes('-Z'))
+        assert.ok(args.includes('480'))
+        const outIndex = args.indexOf('--out')
+        await fs.writeFile(args[outIndex + 1], jpegBytes)
+        return ''
+      }
+    })
+    const image = resolved[0].images[0]
+    assert.equal(image.note, null)
+    assert.equal(image.dataUri, `data:image/jpeg;base64,${jpegBytes.toString('base64')}`)
+    assert.equal(sipsCalls, 1)
+    // The temporary download directory was cleaned up.
+    assert.deepEqual(await fs.readdir(tmpRoot), [])
+
+    // Oversized thumbnails are skipped with a placeholder instead of being sent.
+    const oversized = await resolveChatImages(settings({ ownerChatId: 'oc_x' }), [imageMessage('om_big', ['key_big_123456'])], createChatImageCache(), {
+      tmpRoot,
+      now: () => 43,
+      run: async (args) => {
+        const outPath = args[args.indexOf('--output') + 1]
+        await fs.writeFile(outPath, Buffer.from([1]))
+        return JSON.stringify({ ok: true, data: {} })
+      },
+      runSips: async (_command, args) => {
+        const outPath = args[args.indexOf('--out') + 1]
+        await fs.writeFile(outPath, Buffer.alloc(CHAT_IMAGE_MAX_BYTES + 1, 1))
+        return ''
+      }
+    })
+    assert.equal(oversized[0].images[0].dataUri, null)
+    assert.equal(oversized[0].images[0].note, '图片过大')
+    assert.deepEqual(await fs.readdir(tmpRoot), [])
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true })
   }
 })

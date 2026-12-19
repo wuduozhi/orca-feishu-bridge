@@ -8,24 +8,29 @@ import {
   scriptPathFor
 } from './settings'
 
-test('defaults mirror the launchd plist and manage the bridge by default', () => {
-  assert.equal(DEFAULT_SETTINGS.botHome, '/Users/wdz/.orca/bots/github')
+test('defaults are generic and manage the bridge by default', () => {
+  assert.equal(DEFAULT_SETTINGS.botHome, '')
   assert.equal(DEFAULT_SETTINGS.manageBridge, true)
-  assert.equal(DEFAULT_SETTINGS.launchdLabel, 'com.xiaozhi.feishu-bridge')
+  assert.equal(DEFAULT_SETTINGS.launchdLabel, '')
+  assert.equal(DEFAULT_SETTINGS.automationId, '')
+  assert.equal(DEFAULT_SETTINGS.ownerChatId, '')
+  assert.equal(DEFAULT_SETTINGS.ownerOpenId, '')
+  assert.equal(DEFAULT_SETTINGS.orcaCliCommand, 'orca')
+  assert.equal(DEFAULT_SETTINGS.homeDir, '')
+  assert.equal(DEFAULT_SETTINGS.pathEnv, '')
   assert.equal(PYTHON_COMMAND, '/usr/bin/python3')
-  assert.equal(scriptPathFor(DEFAULT_SETTINGS.botHome), '/Users/wdz/.orca/bots/github/scripts/feishu_bridge.py')
-  assert.deepEqual(childArgs(DEFAULT_SETTINGS.botHome), [
-    '-I',
-    '/Users/wdz/.orca/bots/github/scripts/feishu_bridge.py'
-  ])
+  assert.equal(scriptPathFor(DEFAULT_SETTINGS.botHome), '')
+  assert.equal(scriptPathFor('/tmp/bot'), '/tmp/bot/scripts/feishu_bridge.py')
+  assert.deepEqual(childArgs('/tmp/bot'), ['-I', '/tmp/bot/scripts/feishu_bridge.py'])
   assert.deepEqual(buildChildEnv(DEFAULT_SETTINGS), {
-    FEISHU_AUTOMATION_ID: 'bfddeffe-45c8-4107-97ab-09f6b9ebf351',
+    FEISHU_AUTOMATION_ID: '',
     FEISHU_DEBOUNCE_SECONDS: '5',
-    FEISHU_OWNER_CHAT_ID: 'oc_cfd5693fa6af5ee498bc1c1fc73a7674',
+    FEISHU_OWNER_CHAT_ID: '',
+    FEISHU_OWNER_OPEN_ID: '',
     FEISHU_SWEEP_SECONDS: '20',
-    HOME: '/Users/wdz',
-    ORCA_CLI_COMMAND: '/usr/local/bin/orca',
-    PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    HOME: '',
+    ORCA_CLI_COMMAND: 'orca',
+    PATH: ''
   })
 })
 
@@ -57,6 +62,7 @@ test('normalizeSettings accepts numbers and rejects invalid values', () => {
   assert.equal(normalizeSettings({ sweepSeconds: -5 }).sweepSeconds, 20)
   assert.equal(normalizeSettings({ debounceSeconds: 'abc' }).debounceSeconds, 5)
   assert.equal(normalizeSettings({ sweepSeconds: 0 }).sweepSeconds, 0)
+  assert.equal(normalizeSettings({ ownerOpenId: '  ou_x  ' }).ownerOpenId, 'ou_x')
 })
 
 test('buildChildEnv reflects overridden settings', () => {
@@ -66,6 +72,7 @@ test('buildChildEnv reflects overridden settings', () => {
     manageBridge: true,
     automationId: 'auto-1',
     ownerChatId: 'oc_1',
+    ownerOpenId: 'ou_1',
     debounceSeconds: 2,
     sweepSeconds: 0,
     orcaCliCommand: '/bin/orca',
@@ -76,6 +83,7 @@ test('buildChildEnv reflects overridden settings', () => {
     'FEISHU_AUTOMATION_ID',
     'FEISHU_DEBOUNCE_SECONDS',
     'FEISHU_OWNER_CHAT_ID',
+    'FEISHU_OWNER_OPEN_ID',
     'FEISHU_SWEEP_SECONDS',
     'HOME',
     'ORCA_CLI_COMMAND',
@@ -83,6 +91,7 @@ test('buildChildEnv reflects overridden settings', () => {
   ])
   assert.equal(env.FEISHU_AUTOMATION_ID, 'auto-1')
   assert.equal(env.FEISHU_OWNER_CHAT_ID, 'oc_1')
+  assert.equal(env.FEISHU_OWNER_OPEN_ID, 'ou_1')
   assert.equal(env.FEISHU_DEBOUNCE_SECONDS, '2')
   assert.equal(env.FEISHU_SWEEP_SECONDS, '0')
   assert.equal(env.ORCA_CLI_COMMAND, '/bin/orca')

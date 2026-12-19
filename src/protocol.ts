@@ -16,19 +16,46 @@ export interface BridgeExit {
   at: number
 }
 
+/** Where an auto-detectable setting value came from (shown in the panel). */
+export type BridgeSettingSource =
+  | 'setting'
+  | 'detected'
+  | 'topics'
+  | 'bridge-config'
+  | 'cache'
+  | 'lark-cli'
+  | 'environment'
+  | 'missing'
+  | 'ambiguous'
+
+export interface BridgeSettingsResolution {
+  botHome: BridgeSettingSource
+  ownerChatId: BridgeSettingSource
+  ownerOpenId: BridgeSettingSource
+  automationId: BridgeSettingSource
+  homeDir: BridgeSettingSource
+  pathEnv: BridgeSettingSource
+  botHomeError: string | null
+  ownerOpenIdError: string | null
+  automationIdError: string | null
+}
+
 export interface BridgeSettingsView {
   botHome: string
   manageBridge: boolean
   launchdLabel: string
   automationId: string
   ownerChatId: string
+  ownerOpenId: string
   debounceSeconds: number
   sweepSeconds: number
   orcaCliCommand: string
   homeDir: string
   pathEnv: string
-  /** Absolute path of the Python script the supervisor runs. */
+  /** Absolute path of the Python script the supervisor runs ('' when botHome is unset). */
   scriptPath: string
+  /** Sources and errors of resolved/auto-detected settings. */
+  resolution: BridgeSettingsResolution
 }
 
 export interface BridgeRuntimeView {
@@ -40,7 +67,7 @@ export interface BridgeRuntimeView {
   lastExit: BridgeExit | null
   nextRestartAt: number | null
   lastError: string | null
-  blockedReason: 'launchd' | 'other-process' | null
+  blockedReason: 'launchd' | 'other-process' | 'config' | null
 }
 
 export interface BridgeLogView {
@@ -82,6 +109,16 @@ export interface BridgeTopicsView {
 
 export type BridgeChatKind = 'text' | 'post' | 'other'
 
+export interface BridgeChatImage {
+  messageId: string
+  /** lark-cli image file key (`img_v3_...`). */
+  fileKey: string
+  /** Small JPEG thumbnail as a data URI, or null when unavailable (see `note`). */
+  dataUri: string | null
+  /** Short placeholder reason when `dataUri` is null (下载失败 / 图片过大 / 缩略图生成失败 / ...). */
+  note: string | null
+}
+
 export interface BridgeChatMessage {
   messageId: string
   /** Time as lark-cli formats it ("YYYY-MM-DD HH:MM"). */
@@ -92,6 +129,8 @@ export interface BridgeChatMessage {
   /** Readable text, control characters stripped and truncated to 500 characters. */
   text: string
   isReply: boolean
+  /** Image thumbnails (bounded); image markers are stripped from `text`. */
+  images: BridgeChatImage[]
 }
 
 export interface BridgeChatView {
@@ -124,7 +163,7 @@ export interface BridgeSnapshot {
 
 export interface RestartResult {
   ok: boolean
-  reason: 'disabled' | 'launchd' | 'other-process' | 'spawn-failed' | null
+  reason: 'disabled' | 'config' | 'launchd' | 'other-process' | 'spawn-failed' | null
   message: string
   snapshot: BridgeSnapshot
 }

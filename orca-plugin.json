@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.3.0",
-  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py），替代 launchd 层：子进程守护、面板监控日志/补漏/主题/聊天记录、状态栏与命令。",
+  "version": "0.4.0",
+  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/只读聊天记录与图片缩略图）、状态栏与命令；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"
   },
@@ -56,74 +56,81 @@
       {
         "key": "manageBridge",
         "title": "接管飞书桥（管理进程）",
-        "description": "默认开启：安装插件即由插件启动并守护 feishu_bridge.py。检测到 launchd 服务（com.xiaozhi.feishu-bridge）或另一个 feishu_bridge.py 进程时不会启动，而是显示冲突并让出；停掉 launchd 后自动接管。设为 false 则只观察、不启动。",
+        "description": "默认开启：安装插件即由插件启动并守护 feishu_bridge.py。检测到 launchd 服务（若配置了 launchdLabel）或另一个 feishu_bridge.py 进程时不会启动，而是显示冲突并让出。设为 false 则只观察、不启动。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "botHome",
         "title": "Bot Home",
-        "description": "机器人目录，包含 scripts/feishu_bridge.py、logs/feishu-bridge.log、logs/feishu-bridge-sweep.json、feishu/topics.json。",
+        "description": "机器人目录，包含 scripts/feishu_bridge.py、logs/、feishu/。留空自动检测 ~/.orca/bots/*/scripts/feishu_bridge.py（唯一时）；找不到或找到多个时面板会提示填写。",
         "type": "string",
-        "default": "/Users/wdz/.orca/bots/github"
+        "default": ""
       },
       {
         "key": "launchdLabel",
-        "title": "launchd 服务标签",
-        "description": "用于冲突检测的 launchd 服务标签；该服务加载中时插件不会启动自己的桥，也不会操作它。",
+        "title": "launchd 服务标签（可选）",
+        "description": "用于冲突检测的 launchd 服务标签；留空跳过 launchd 探测（仍会检测其他 feishu_bridge.py 进程）。插件只读 launchctl print，绝不操作 launchd。",
         "type": "string",
-        "default": "com.xiaozhi.feishu-bridge"
+        "default": ""
       },
       {
         "key": "automationId",
-        "title": "FEISHU_AUTOMATION_ID",
-        "description": "桥触发 Orca 自动化「飞书消息处理」使用的 automation id。",
+        "title": "自动化 ID",
+        "description": "Orca 自动化「飞书消息处理」的 id（桥用它触发处理）。留空自动从 `orca automations list --json` 按名称检测；仍找不到时可在 Settings 填写。",
         "type": "string",
-        "default": "bfddeffe-45c8-4107-97ab-09f6b9ebf351"
+        "default": ""
       },
       {
         "key": "ownerChatId",
-        "title": "FEISHU_OWNER_CHAT_ID",
-        "description": "主人私聊 chat id，补漏线程用它拉取最近消息。",
+        "title": "主人私聊 Chat ID",
+        "description": "主人私聊 chat id（补漏与聊天记录用）。留空自动取 <botHome>/feishu/topics.json 的第一个 feishu_chat_ids，其次 feishu/bridge-config.json。",
         "type": "string",
-        "default": "oc_cfd5693fa6af5ee498bc1c1fc73a7674"
+        "default": ""
+      },
+      {
+        "key": "ownerOpenId",
+        "title": "主人 Open ID",
+        "description": "桥只处理这个 open_id 发来的消息。留空依次从 feishu/bridge-config.json、插件缓存、`lark-cli im +chat-messages-list` 最近消息自动检测。",
+        "type": "string",
+        "default": ""
       },
       {
         "key": "debounceSeconds",
-        "title": "FEISHU_DEBOUNCE_SECONDS",
-        "description": "消息合并窗口（秒）。",
+        "title": "消息合并窗口（秒）",
+        "description": "FEISHU_DEBOUNCE_SECONDS：同一批消息合并为一次自动化运行。",
         "type": "number",
         "default": 5,
         "minimum": 0
       },
       {
         "key": "sweepSeconds",
-        "title": "FEISHU_SWEEP_SECONDS",
-        "description": "断线补漏线程轮询间隔（秒）；0 表示关闭补漏。",
+        "title": "断线补漏间隔（秒）",
+        "description": "FEISHU_SWEEP_SECONDS：断线补漏线程轮询间隔；0 表示关闭补漏。",
         "type": "number",
         "default": 20,
         "minimum": 0
       },
       {
         "key": "orcaCliCommand",
-        "title": "ORCA_CLI_COMMAND",
-        "description": "桥调用 `orca automations run` 使用的 orca 可执行文件路径。",
+        "title": "Orca CLI 命令",
+        "description": "桥调用 `orca automations run` 使用的 orca 可执行文件（默认 `orca`，在 PATH 中查找）。",
         "type": "string",
-        "default": "/usr/local/bin/orca"
+        "default": "orca"
       },
       {
         "key": "homeDir",
-        "title": "HOME",
-        "description": "传给桥子进程的 HOME（lark-cli 配置等依赖它）。",
+        "title": "HOME（可选）",
+        "description": "传给桥子进程的 HOME（lark-cli 配置等依赖它）。留空使用当前用户 HOME。",
         "type": "string",
-        "default": "/Users/wdz"
+        "default": ""
       },
       {
         "key": "pathEnv",
-        "title": "PATH",
-        "description": "传给桥子进程的 PATH，需要包含 lark-cli 所在目录（当前 /opt/homebrew/bin）。",
+        "title": "PATH（可选）",
+        "description": "传给桥子进程的 PATH，需要包含 lark-cli 所在目录。留空使用当前进程 PATH 并补充 /opt/homebrew/bin 与 /usr/local/bin。",
         "type": "string",
-        "default": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        "default": ""
       }
     ]
   }

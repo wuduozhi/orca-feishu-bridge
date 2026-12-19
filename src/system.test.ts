@@ -60,6 +60,7 @@ test('really spawns the python bridge, passes the plist env, and kills its proce
       launchdLabel: 'com.example.orca-feishu-nonexistent-label',
       automationId: 'auto-test',
       ownerChatId: 'oc_test',
+      ownerOpenId: 'ou_test',
       debounceSeconds: 3,
       sweepSeconds: 7,
       orcaCliCommand: '/bin/echo',
@@ -90,11 +91,12 @@ test('really spawns the python bridge, passes the plist env, and kills its proce
       assert.deepEqual(probe.argv, [])
       assert.equal(probe.script, scriptPath)
       // macOS's /usr/bin/python3 injects a few system variables of its own (SDKROOT, LC_CTYPE ...);
-      // what the supervisor passes is exactly these seven plist keys.
+      // what the supervisor passes is exactly these eight keys.
       const expectedEnv: Record<string, string> = {
         FEISHU_AUTOMATION_ID: 'auto-test',
         FEISHU_DEBOUNCE_SECONDS: '3',
         FEISHU_OWNER_CHAT_ID: 'oc_test',
+        FEISHU_OWNER_OPEN_ID: 'ou_test',
         FEISHU_SWEEP_SECONDS: '7',
         HOME: '/tmp',
         ORCA_CLI_COMMAND: '/bin/echo',
