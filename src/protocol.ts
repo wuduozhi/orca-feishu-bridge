@@ -80,6 +80,30 @@ export interface BridgeTopicsView {
   error: string | null
 }
 
+export type BridgeChatKind = 'text' | 'post' | 'other'
+
+export interface BridgeChatMessage {
+  messageId: string
+  /** Time as lark-cli formats it ("YYYY-MM-DD HH:MM"). */
+  time: string
+  /** "owner", "bot", or the sender's display name. */
+  sender: string
+  kind: BridgeChatKind
+  /** Readable text, control characters stripped and truncated to 500 characters. */
+  text: string
+  isReply: boolean
+}
+
+export interface BridgeChatView {
+  chatId: string
+  /** Epoch ms of the last successful fetch, or null before the first success. */
+  fetchedAt: number | null
+  /** Oldest first; at most 30 non-deleted messages of the owner DM with the bot. */
+  messages: BridgeChatMessage[]
+  /** Last fetch error (safe text, never message bodies); messages keep the last good data. */
+  error: string | null
+}
+
 export interface BridgeSnapshot {
   now: number
   settings: BridgeSettingsView
@@ -95,6 +119,7 @@ export interface BridgeSnapshot {
   log: BridgeLogView
   sweep: BridgeSweepView
   topics: BridgeTopicsView
+  chat: BridgeChatView
 }
 
 export interface RestartResult {
@@ -106,8 +131,8 @@ export interface RestartResult {
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Current runtime, launchd, log tail, sweep and topics. */
-    'bridge.status': { output: BridgeSnapshot }
+    /** Current runtime, launchd, log tail, sweep, topics and chat history. Pass `refreshChat` to fetch chat now. */
+    'bridge.status': { input: { refreshChat?: boolean } | undefined; output: BridgeSnapshot }
     /** Restart the supervised bridge. Refused unless manageBridge is on and no launchd bridge is loaded. */
     'bridge.restart': { output: RestartResult }
   }

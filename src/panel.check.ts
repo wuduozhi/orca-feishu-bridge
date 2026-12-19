@@ -9,7 +9,10 @@ const SAFE_HOST = {
   settings: {
     botHome: '/tmp/orca-feishu-bridge-check-nonexistent',
     manageBridge: false,
-    launchdLabel: 'com.example.orca-feishu-check-none'
+    launchdLabel: 'com.example.orca-feishu-check-none',
+    // Keep the worker's chat refresh from ever finding the real lark-cli during a check.
+    pathEnv: '/tmp/orca-feishu-bridge-check-no-bin',
+    homeDir: '/tmp/orca-feishu-bridge-check-no-home'
   }
 }
 
@@ -62,6 +65,18 @@ export default defineCheck({
           lastExit: { code: 1, signal: null, at: FIXTURE_NOW - 10000 },
           nextRestartAt: FIXTURE_NOW + 4000,
           lastError: 'spawn error: ENOENT'
+        })
+    }
+  },
+  chatError: {
+    ...SAFE_HOST,
+    requests: {
+      'bridge.status': () =>
+        makeSnapshot({
+          state: 'running',
+          manageBridge: true,
+          pid: 12345,
+          chat: { error: 'lark-cli 超时（10 秒）' }
         })
     }
   },

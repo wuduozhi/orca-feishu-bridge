@@ -1,4 +1,4 @@
-import type { BridgeExit, BridgeRuntimeState, BridgeSnapshot } from './protocol'
+import type { BridgeChatView, BridgeExit, BridgeRuntimeState, BridgeSnapshot } from './protocol'
 
 export interface SnapshotOptions {
   now?: number
@@ -14,9 +14,45 @@ export interface SnapshotOptions {
   lastError?: string | null
   nextRestartAt?: number | null
   botHome?: string
+  chat?: Partial<BridgeChatView>
 }
 
 export const FIXTURE_NOW = 1_797_687_000_000 // 2026-12-19 21:30:00 +08:00
+
+const DEFAULT_CHAT_MESSAGES = [
+  {
+    messageId: 'om_chat_001',
+    time: '2026-12-19 21:20',
+    sender: 'owner',
+    kind: 'text' as const,
+    text: '帮我看看今天飞书桥有没有漏消息',
+    isReply: false
+  },
+  {
+    messageId: 'om_chat_002',
+    time: '2026-12-19 21:20',
+    sender: 'bot',
+    kind: 'post' as const,
+    text: '补漏线程上次检查在 4 秒前，最近没有发现遗漏。',
+    isReply: true
+  },
+  {
+    messageId: 'om_chat_003',
+    time: '2026-12-19 21:22',
+    sender: 'owner',
+    kind: 'text' as const,
+    text: '好的，谢谢',
+    isReply: false
+  },
+  {
+    messageId: 'om_chat_004',
+    time: '2026-12-19 21:25',
+    sender: 'bot',
+    kind: 'other' as const,
+    text: '[image]',
+    isReply: false
+  }
+]
 
 /** Deterministic snapshot for panel tests and `orca plugin check` scenarios. */
 export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
@@ -91,6 +127,13 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
         { slug: 'beta', name: '主题 Beta', lastActive: '2026-12-18T09:00:00' }
       ],
       error: null
+    },
+    chat: {
+      chatId: 'oc_cfd5693fa6af5ee498bc1c1fc73a7674',
+      fetchedAt: now - 3000,
+      messages: DEFAULT_CHAT_MESSAGES,
+      error: null,
+      ...options.chat
     }
   }
 }

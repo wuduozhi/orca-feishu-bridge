@@ -1,6 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { CHAT_REFRESH_MS, emptyChatView, fetchChatView } from './chat'
 import { readBotFiles, readFileSignature } from './files'
-import type { BridgeExit, BridgeSnapshot, RestartResult } from './protocol'
+import type { BridgeChatView, BridgeExit, BridgeSnapshot, RestartResult } from './protocol'
 import { normalizeSettings, scriptPathFor, type BridgeSettings } from './settings'
 import { BridgeSupervisor, type RestartOutcome, type RuntimeStatus } from './supervisor'
 import { createRealDeps } from './system'
@@ -22,10 +23,14 @@ interface WorkerContext {
   readonly supervisor: BridgeSupervisor
   readonly disposables: { dispose(): void }[]
   pollTimer: ReturnType<typeof setInterval> | null
+  chatTimer: ReturnType<typeof setInterval> | null
   broadcastTimer: ReturnType<typeof setTimeout> | null
   lastSignature: string
   lastBarKey: string
   lastSavedStatsKey: string
+  lastChatErrorLogged: string
+  chat: BridgeChatView
+  chatInflight: Promise<BridgeChatView> | null
   ready: boolean
   stopped: boolean
 }
@@ -176,6 +181,13 @@ export function formatStatusText(snap: BridgeSnapshot): string {
   lines.push(
     `主题: ${snap.topics.total} 个（活跃 ${snap.topics.active} / 归档 ${snap.topics.archived}）${snap.topics.error ? ` 读取错误：${snap.topics.error}` : ''}`
   )
+  if (snap.chat.error) {
+    lines.push(`聊天记录: ${snap.chat.messages.length} 条（最近刷新失败：${snap.chat.error}）`)
+  } else if (snap.chat.fetchedAt !== null) {
+    lines.push(`聊天记录: ${snap.chat.messages.length} 条 · 更新于 ${fmtTime(snap.chat.fetchedAt)}`)
+  } else {
+    lines.push('聊天记录: 尚未刷新')
+  }
   return lines.join('\n')
 }
 
@@ -183,7 +195,8 @@ export function formatStatusText(snap: BridgeSnapshot): string {
 export async function buildSnapshot(
   settings: BridgeSettings,
   status: RuntimeStatus,
-  now: number = Date.now()
+  now: number = Date.now(),
+  chat: BridgeChatView | null = null
 ): Promise<BridgeSnapshot> {
   const files = await readBotFiles(settings, now)
   return {
@@ -220,7 +233,8 @@ export async function buildSnapshot(
     externalPid: status.externalPid,
     log: files.log,
     sweep: files.sweep,
-    topics: files.topics
+    topics: files.topics,
+    chat: chat ?? emptyChatView(settings.ownerChatId)
   }
 }
 
@@ -229,12 +243,45 @@ function scheduleBroadcast(orca: OrcaWorkerApi, ctx: WorkerContext): void {
   ctx.broadcastTimer = setTimeout(() => {
     ctx.broadcastTimer = null
     if (ctx.stopped) return
-    void buildSnapshot(ctx.settings, ctx.supervisor.status())
+    void buildSnapshot(ctx.settings, ctx.supervisor.status(), Date.now(), ctx.chat)
       .then((snapshot) => {
         if (!ctx.stopped) orca.panels.post('bridge.changed', snapshot)
       })
       .catch((err) => orca.log(`broadcast snapshot failed: ${errorMessage(err)}`))
   }, BROADCAST_DEBOUNCE_MS)
+}
+
+/**
+ * Latest chat view. `fetchChatView` never throws: on failure old messages stay and `error` is
+ * set. Only a safe error string is logged (never message bodies or credentials).
+ */
+function refreshChat(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<BridgeChatView> {
+  if (ctx.stopped) return Promise.resolve(ctx.chat)
+  if (ctx.chatInflight) return ctx.chatInflight
+  const settings = ctx.settings
+  const promise = fetchChatView(settings, ctx.chat)
+    .then((view) => {
+      if (ctx.stopped || ctx.settings !== settings) return view
+      ctx.chat = view
+      if (view.error !== null && view.error !== ctx.lastChatErrorLogged) {
+        ctx.lastChatErrorLogged = view.error
+        orca.log(`chat refresh failed: ${view.error}`)
+      } else if (view.error === null) {
+        ctx.lastChatErrorLogged = ''
+      }
+      scheduleBroadcast(orca, ctx)
+      return view
+    })
+    .catch((err) => {
+      if (!ctx.stopped) orca.log(`chat refresh error: ${errorMessage(err)}`)
+      return ctx.chat
+    })
+    .then((view) => {
+      if (ctx.chatInflight === promise) ctx.chatInflight = null
+      return view
+    })
+  ctx.chatInflight = promise
+  return promise
 }
 
 async function updateStatusBar(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<void> {
@@ -281,12 +328,22 @@ async function handleSettingsChange(orca: OrcaWorkerApi, ctx: WorkerContext): Pr
     const next = normalizeSettings(await orca.settings.get())
     if (JSON.stringify(next) === JSON.stringify(ctx.settings)) return
     orca.log('settings changed; reconciling bridge supervisor')
+    const chatAffected =
+      next.ownerChatId !== ctx.settings.ownerChatId ||
+      next.pathEnv !== ctx.settings.pathEnv ||
+      next.homeDir !== ctx.settings.homeDir
     ctx.settings = next
+    if (chatAffected) {
+      ctx.chat = emptyChatView(next.ownerChatId)
+      ctx.chatInflight = null
+      ctx.lastChatErrorLogged = ''
+    }
     await ctx.supervisor.setConfig(next)
     ctx.status = ctx.supervisor.status()
     await updateStatusBar(orca, ctx)
     ctx.lastSignature = await readFileSignature(next).catch(() => '')
     scheduleBroadcast(orca, ctx)
+    if (chatAffected) void refreshChat(orca, ctx)
   } catch (err) {
     orca.log(`settings reload failed: ${errorMessage(err)}`)
   }
@@ -324,10 +381,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     supervisor,
     disposables: [],
     pollTimer: null,
+    chatTimer: null,
     broadcastTimer: null,
     lastSignature: '',
     lastBarKey: '',
     lastSavedStatsKey: statsKey(stats),
+    lastChatErrorLogged: '',
+    chat: emptyChatView(settings.ownerChatId),
+    chatInflight: null,
     ready: false,
     stopped: false
   }
@@ -335,16 +396,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const current = ctx
 
   current.disposables.push(
-    orca.panels.handle('bridge.status', async () => buildSnapshot(current.settings, current.supervisor.status())),
+    orca.panels.handle('bridge.status', async (input) => {
+      if (input && (input as { refreshChat?: unknown }).refreshChat === true) {
+        await refreshChat(orca, current)
+      }
+      return buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat)
+    }),
     orca.panels.handle('bridge.restart', async (): Promise<RestartResult> => {
       const outcome: RestartOutcome = await current.supervisor.restart()
       current.status = current.supervisor.status()
       await updateStatusBar(orca, current)
-      const snapshot = await buildSnapshot(current.settings, current.supervisor.status())
+      const snapshot = await buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat)
       return { ...outcome, snapshot }
     }),
     orca.commands.register('feishu-bridge.show-status', async () => {
-      const snapshot = await buildSnapshot(current.settings, current.supervisor.status())
+      const snapshot = await buildSnapshot(current.settings, current.supervisor.status(), Date.now(), current.chat)
       return formatStatusText(snapshot)
     }),
     orca.commands.register('feishu-bridge.restart', async () => {
@@ -381,6 +447,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const timer = current.pollTimer as unknown as { unref?: () => void }
   if (typeof timer.unref === 'function') timer.unref()
 
+  current.chatTimer = setInterval(() => {
+    if (current.stopped) return
+    void refreshChat(orca, current)
+  }, CHAT_REFRESH_MS)
+  const chatTimer = current.chatTimer as unknown as { unref?: () => void }
+  if (typeof chatTimer.unref === 'function') chatTimer.unref()
+  void refreshChat(orca, current)
+
   orca.log(
     `feishu-bridge plugin ready (botHome=${current.settings.botHome}, manageBridge=${current.settings.manageBridge})`
   )
@@ -394,6 +468,10 @@ export async function deactivate(): Promise<void> {
   if (ctx.pollTimer !== null) {
     clearInterval(ctx.pollTimer)
     ctx.pollTimer = null
+  }
+  if (ctx.chatTimer !== null) {
+    clearInterval(ctx.chatTimer)
+    ctx.chatTimer = null
   }
   if (ctx.broadcastTimer !== null) {
     clearTimeout(ctx.broadcastTimer)

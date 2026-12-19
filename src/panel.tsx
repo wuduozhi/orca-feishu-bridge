@@ -3,10 +3,12 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Card,
   CodeView,
+  Collapsible,
   Heading,
   KeyValue,
   List,
@@ -18,10 +20,11 @@ import {
   Skeleton,
   Stack,
   Text,
+  update,
   type PanelContext,
   type Tone
 } from 'orca'
-import type { BridgeSnapshot } from './protocol'
+import type { BridgeChatMessage, BridgeChatView, BridgeSnapshot } from './protocol'
 
 type KeyValueItem = { label: string; value: string | number | boolean | null; tone?: Tone; code?: boolean }
 
@@ -29,7 +32,23 @@ const snapshot = atom<BridgeSnapshot | null>(null)
 const requestError = atom<string | null>(null)
 const action = atom<{ ok: boolean; message: string } | null>(null)
 const busy = atom(false)
+const chatBusy = atom(false)
 const loading = atom(true)
+
+type SectionKey = 'runtime' | 'log' | 'sweep' | 'topics' | 'chat'
+const DEFAULT_SECTIONS: Record<SectionKey, boolean> = {
+  runtime: true,
+  // The log tail is the long section the owner wants folded by default; summary stays in the header.
+  log: false,
+  sweep: false,
+  topics: false,
+  chat: true
+}
+const sectionsOpen = atom<Record<SectionKey, boolean>>({ ...DEFAULT_SECTIONS })
+
+function setSection(key: SectionKey, open: boolean): void {
+  update(sectionsOpen, (previous) => (previous[key] === open ? previous : { ...previous, [key]: open }))
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -49,10 +68,84 @@ function fmtTime(ms: number | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+function fmtClock(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '—'
+  const d = new Date(ms)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`
+}
+
+function runtimeSummary(snap: BridgeSnapshot, view: StatusView | null): string {
+  const pid = snap.runtime.pid !== null ? ` · pid ${snap.runtime.pid}` : ''
+  return `${view ? view.badge : '—'}${pid} · 重启 ${snap.runtime.restarts} 次`
+}
+
+function logSummary(snap: BridgeSnapshot): string {
+  if (snap.log.error) return `读取失败：${snap.log.error}`
+  if (!snap.log.exists) return '文件不存在'
+  return `${fmtBytes(snap.log.size)} · 更新于 ${fmtClock(snap.log.mtimeMs)}`
+}
+
+function sweepSummary(snap: BridgeSnapshot): string {
+  const sweep = snap.sweep
+  if (sweep.expectedSeconds <= 0) return '已禁用 (FEISHU_SWEEP_SECONDS=0)'
+  if (sweep.error) return `读取失败：${sweep.error}`
+  if (!sweep.exists || sweep.lastCheckMs === null) return '状态文件不存在'
+  const age = sweep.ageSeconds !== null ? `${Math.round(sweep.ageSeconds)} 秒前` : '—'
+  return `${sweep.stale ? '已过期' : '正常'} · last_check ${age}`
+}
+
+function topicsSummary(snap: BridgeSnapshot): string {
+  return `共 ${snap.topics.total} 个 · 活跃 ${snap.topics.active} · 归档 ${snap.topics.archived}`
+}
+
+function chatSummary(chat: BridgeChatView): string {
+  if (chat.fetchedAt === null) {
+    return chat.error ? `读取失败：${chat.error}` : '尚未刷新'
+  }
+  const failed = chat.error ? ' · 刷新失败' : ''
+  return `${chat.messages.length} 条 · 更新于 ${fmtClock(chat.fetchedAt)}${failed}`
+}
+
+function senderLabel(sender: string): string {
+  if (sender === 'owner') return '主人'
+  if (sender === 'bot') return '机器人'
+  return sender || '未知'
+}
+
+function ChatRow({ message }: { message: BridgeChatMessage }) {
+  const fromOwner = message.sender === 'owner'
+  const fromBot = message.sender === 'bot'
+  return (
+    <Row justify={fromOwner ? 'end' : 'start'}>
+      <Box
+        direction="column"
+        gap="xs"
+        padding="sm"
+        radius="md"
+        maxWidth="85%"
+        background={fromBot ? 'accent' : 'muted'}
+        border={fromBot ? 'accent' : undefined}
+      >
+        <Row gap="xs" justify="between" align="center">
+          <Text size="xs" weight="semibold" tone={fromBot ? 'accent' : undefined}>
+            {senderLabel(message.sender)}
+            {message.isReply ? ' · 回复' : ''}
+          </Text>
+          <Text size="xs" muted>
+            {message.time || '—'}
+          </Text>
+        </Row>
+        <Text size="sm">{message.text || '（空消息）'}</Text>
+      </Box>
+    </Row>
+  )
 }
 
 interface StatusView {
@@ -177,6 +270,19 @@ async function refresh(): Promise<void> {
   }
 }
 
+async function refreshChat(): Promise<void> {
+  set(chatBusy, true)
+  try {
+    const next = await plugin.request('bridge.status', { refreshChat: true })
+    applySnapshot(next)
+    set(requestError, null)
+  } catch (err) {
+    set(requestError, `刷新聊天记录失败：${errorMessage(err)}`)
+  } finally {
+    set(chatBusy, false)
+  }
+}
+
 async function restartBridge(): Promise<void> {
   set(busy, true)
   set(action, null)
@@ -208,7 +314,9 @@ export default function Panel() {
   const error = read(requestError)
   const result = read(action)
   const isBusy = read(busy)
+  const isChatBusy = read(chatBusy)
   const isLoading = read(loading)
+  const open = read(sectionsOpen)
 
   const view = snap ? describe(snap) : null
   const restartable = snap ? canRestart(snap) : false
@@ -342,66 +450,139 @@ export default function Panel() {
 
       {snap ? (
         <>
-          <Card title="运行状态">
-            <KeyValue items={statusItems} />
+          <Card>
+            <Collapsible
+              title="运行状态"
+              description={runtimeSummary(snap, view)}
+              open={open.runtime}
+              onChange={(next) => setSection('runtime', next)}
+            >
+              <KeyValue items={statusItems} />
+            </Collapsible>
           </Card>
 
-          <Card title="桥日志尾部">
-            <Stack gap="xs">
-              <Text muted size="xs">
-                {snap.log.path}
-                {snap.log.exists
-                  ? ` · ${fmtBytes(snap.log.size)} · 更新于 ${fmtTime(snap.log.mtimeMs)}`
-                  : '（文件不存在）'}
-              </Text>
-              {snap.log.error ? (
-                <Text tone="danger" size="xs">
-                  读取日志失败：{snap.log.error}
-                </Text>
-              ) : (
-                <CodeView
-                  code={snap.log.tail || '（日志为空）'}
-                  language="text"
-                  lineNumbers={false}
-                  wrap
-                  maxHeight="md"
-                />
-              )}
-            </Stack>
-          </Card>
-
-          <Card title="补漏线程状态 (feishu-bridge-sweep.json)">
-            <Stack gap="xs">
-              <KeyValue items={sweepItems} />
-            </Stack>
-          </Card>
-
-          <Card title="主题 (feishu/topics.json)">
-            <Stack gap="sm">
-              <KeyValue items={topicItems} />
-              {snap.topics.error ? (
-                <Text tone="danger" size="xs">
-                  读取主题失败：{snap.topics.error}
-                </Text>
-              ) : snap.topics.recent.length > 0 ? (
-                <List label="最近活跃主题">
-                  {snap.topics.recent.map((topic) => (
-                    <ListItem
-                      key={topic.slug || topic.name}
-                      title={topic.name}
-                      description={`${topic.slug} · ${topic.lastActive ?? '—'}`}
-                    />
-                  ))}
-                </List>
-              ) : (
+          <Card>
+            <Collapsible
+              title="桥日志尾部"
+              description={logSummary(snap)}
+              open={open.log}
+              onChange={(next) => setSection('log', next)}
+            >
+              <Stack gap="xs">
                 <Text muted size="xs">
-                  暂无活跃主题
+                  {snap.log.path}
+                  {snap.log.exists
+                    ? ` · ${fmtBytes(snap.log.size)} · 更新于 ${fmtTime(snap.log.mtimeMs)}`
+                    : '（文件不存在）'}
                 </Text>
-              )}
-              <Text muted size="xs">
-                {snap.topics.path}
-              </Text>
-            </Stack>
+                {snap.log.error ? (
+                  <Text tone="danger" size="xs">
+                    读取日志失败：{snap.log.error}
+                  </Text>
+                ) : (
+                  <CodeView
+                    code={snap.log.tail || '（日志为空）'}
+                    language="text"
+                    lineNumbers={false}
+                    wrap
+                    maxHeight="md"
+                  />
+                )}
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="补漏线程状态 (feishu-bridge-sweep.json)"
+              description={sweepSummary(snap)}
+              open={open.sweep}
+              onChange={(next) => setSection('sweep', next)}
+            >
+              <Stack gap="xs">
+                <KeyValue items={sweepItems} />
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="主题 (feishu/topics.json)"
+              description={topicsSummary(snap)}
+              open={open.topics}
+              onChange={(next) => setSection('topics', next)}
+            >
+              <Stack gap="sm">
+                <KeyValue items={topicItems} />
+                {snap.topics.error ? (
+                  <Text tone="danger" size="xs">
+                    读取主题失败：{snap.topics.error}
+                  </Text>
+                ) : snap.topics.recent.length > 0 ? (
+                  <List label="最近活跃主题">
+                    {snap.topics.recent.map((topic) => (
+                      <ListItem
+                        key={topic.slug || topic.name}
+                        title={topic.name}
+                        description={`${topic.slug} · ${topic.lastActive ?? '—'}`}
+                      />
+                    ))}
+                  </List>
+                ) : (
+                  <Text muted size="xs">
+                    暂无活跃主题
+                  </Text>
+                )}
+                <Text muted size="xs">
+                  {snap.topics.path}
+                </Text>
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="飞书聊天记录"
+              description={chatSummary(snap.chat)}
+              open={open.chat}
+              onChange={(next) => setSection('chat', next)}
+            >
+              <Stack gap="sm">
+                <Row justify="between" align="center" gap="xs" wrap>
+                  <Text muted size="xs">
+                    主人与机器人的私聊 · 只读
+                    {snap.chat.fetchedAt !== null ? ` · 最近 ${snap.chat.messages.length} 条` : ''}
+                  </Text>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon="refresh"
+                    onPress={refreshChat}
+                    disabled={isChatBusy}
+                    tooltip="通过本地 lark-cli 重新拉取最近消息"
+                  >
+                    {isChatBusy ? '刷新中…' : '刷新聊天'}
+                  </Button>
+                </Row>
+                {snap.chat.error ? (
+                  <Text tone="danger" size="xs">
+                    刷新聊天失败：{snap.chat.error}
+                    {snap.chat.messages.length > 0 ? '（显示上次成功的数据）' : ''}
+                  </Text>
+                ) : null}
+                {snap.chat.messages.length === 0 ? (
+                  <Text muted size="xs">
+                    {snap.chat.fetchedAt === null && !snap.chat.error ? '正在读取聊天记录…' : '暂无聊天记录'}
+                  </Text>
+                ) : (
+                  <Stack gap="xs">
+                    {snap.chat.messages.map((message, index) => (
+                      <ChatRow key={`${message.messageId || message.time}:${index}`} message={message} />
+                    ))}
+                  </Stack>
+                )}
+              </Stack>
+            </Collapsible>
           </Card>
         </>
       ) : isLoading && !error ? (

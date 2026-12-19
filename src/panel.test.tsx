@@ -1,4 +1,4 @@
-import { assert, hostError, mockHost, mount, test } from 'orca/testing'
+import { assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import { FIXTURE_NOW, makeSnapshot } from './snapshot-fixture'
 
@@ -6,7 +6,12 @@ function dump(view: { tree(): unknown }): string {
   return JSON.stringify(view.tree())
 }
 
-test('renders a running bridge, log tail, sweep and topics, and restarts on press', async () => {
+function collapsibleOpen(view: TestPanel, title: string): boolean | undefined {
+  const element = view.find({ type: 'Collapsible', label: title })
+  return element ? (element.props.open as boolean | undefined) : undefined
+}
+
+test('renders collapsible sections with one-line summaries and folds the log tail by default', async () => {
   let current = makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
   let restartCalls = 0
   const host = mockHost({
@@ -27,18 +32,50 @@ test('renders a running bridge, log tail, sweep and topics, and restarts on pres
   })
   const view = await mount(panel, { host })
   const tree = dump(view)
+  // 运行状态 and 飞书聊天记录 start expanded.
   assert.ok(tree.includes('在线'))
   assert.ok(tree.includes('12345'))
-  assert.ok(tree.includes('queued om_abc'))
-  assert.ok(tree.includes('正常'))
-  assert.ok(tree.includes('主题 Alpha'))
   assert.ok(tree.includes('管理开关'))
+  assert.ok(tree.includes('帮我看看今天飞书桥有没有漏消息'))
+  assert.ok(tree.includes('机器人'))
+  assert.ok(tree.includes('主人'))
+  // Long sections start folded; summaries stay in the Collapsible headers.
+  assert.equal(collapsibleOpen(view, '运行状态'), true)
+  assert.equal(collapsibleOpen(view, '桥日志尾部'), false)
+  assert.equal(collapsibleOpen(view, '补漏线程状态 (feishu-bridge-sweep.json)'), false)
+  assert.equal(collapsibleOpen(view, '主题 (feishu/topics.json)'), false)
+  assert.equal(collapsibleOpen(view, '飞书聊天记录'), true)
+  assert.ok(tree.includes('96 B · 更新于'))
+  assert.ok(tree.includes('正常 · last_check 4 秒前'))
+  assert.ok(tree.includes('共 3 个 · 活跃 2 · 归档 1'))
+  assert.ok(tree.includes('4 条 · 更新于'))
+
+  // Clicking a header toggles the section (Collapsible is keyboard-accessible via its button).
+  await view.toggle({ type: 'Collapsible', label: '桥日志尾部' })
+  assert.equal(collapsibleOpen(view, '桥日志尾部'), true)
+  assert.ok(dump(view).includes('queued om_abc'))
+  await view.toggle({ type: 'Collapsible', label: '补漏线程状态 (feishu-bridge-sweep.json)' })
+  assert.equal(collapsibleOpen(view, '补漏线程状态 (feishu-bridge-sweep.json)'), true)
+  assert.ok(dump(view).includes('状态文件'))
+  await view.toggle({ type: 'Collapsible', label: '主题 (feishu/topics.json)' })
+  assert.equal(collapsibleOpen(view, '主题 (feishu/topics.json)'), true)
+  assert.ok(dump(view).includes('主题 Alpha'))
+  await view.toggle({ type: 'Collapsible', label: '桥日志尾部' })
+  assert.equal(collapsibleOpen(view, '桥日志尾部'), false)
+  await view.toggle({ type: 'Collapsible', label: '运行状态' })
+  assert.equal(collapsibleOpen(view, '运行状态'), false)
+  const folded = dump(view)
+  assert.ok(folded.includes('桥日志尾部'))
+  assert.ok(folded.includes('96 B · 更新于'))
+  assert.ok(folded.includes('在线 · pid 12345 · 重启 0 次'))
 
   await view.press({ text: '重启桥' })
   assert.equal(restartCalls, 1)
   const after = dump(view)
   assert.ok(after.includes('54321'))
   assert.ok(after.includes('已重启飞书桥 (pid 54321)'))
+  assert.equal(collapsibleOpen(view, '运行状态'), false)
+  assert.equal(collapsibleOpen(view, '主题 (feishu/topics.json)'), true)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
@@ -169,5 +206,96 @@ test('restart failure is shown without updating the snapshot', async () => {
   assert.ok(tree.includes('重启失败'))
   assert.ok(tree.includes('333'))
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('chat section refreshes manually and keeps old messages on error', async () => {
+  const inputs: unknown[] = []
+  let current = makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
+  const host = mockHost({
+    requests: {
+      'bridge.status': (input) => {
+        inputs.push(input)
+        return current
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.deepEqual(inputs, [undefined])
+  assert.ok(dump(view).includes('帮我看看今天飞书桥有没有漏消息'))
+
+  current = makeSnapshot({
+    now: current.now + 1000,
+    state: 'running',
+    manageBridge: true,
+    pid: 12345,
+    chat: {
+      fetchedAt: current.now + 1000,
+      messages: [
+        {
+          messageId: 'om_new',
+          time: '2026-12-19 21:31',
+          sender: 'bot',
+          kind: 'text',
+          text: '手动刷新后的最新回复',
+          isReply: false
+        }
+      ]
+    }
+  })
+  await view.press({ text: '刷新聊天' })
+  assert.deepEqual(inputs[inputs.length - 1], { refreshChat: true })
+  const after = dump(view)
+  assert.ok(after.includes('手动刷新后的最新回复'))
+  assert.ok(!after.includes('帮我看看今天飞书桥有没有漏消息'))
+
+  // A failed refresh keeps the old message and shows the error line.
+  current = makeSnapshot({
+    now: current.now + 1000,
+    state: 'running',
+    manageBridge: true,
+    pid: 12345,
+    chat: {
+      fetchedAt: current.now,
+      messages: current.chat.messages,
+      error: 'lark-cli 超时（10 秒）'
+    }
+  })
+  await view.press({ text: '刷新聊天' })
+  const failed = dump(view)
+  assert.ok(failed.includes('刷新聊天失败'))
+  assert.ok(failed.includes('lark-cli 超时（10 秒）'))
+  assert.ok(failed.includes('显示上次成功的数据'))
+  assert.ok(failed.includes('手动刷新后的最新回复'))
+  assert.ok(failed.includes('刷新失败'))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('chat section shows a loading line before the first fetch and folds on toggle', async () => {
+  const host = mockHost({
+    requests: {
+      'bridge.status': () =>
+        makeSnapshot({
+          state: 'running',
+          manageBridge: true,
+          pid: 777,
+          chat: { fetchedAt: null, messages: [], error: null }
+        })
+    }
+  })
+  const view = await mount(panel, { host })
+  const tree = dump(view)
+  assert.ok(tree.includes('正在读取聊天记录…'))
+  assert.ok(tree.includes('尚未刷新'))
+  assert.equal(collapsibleOpen(view, '飞书聊天记录'), true)
+  await view.toggle({ type: 'Collapsible', label: '飞书聊天记录' })
+  assert.equal(collapsibleOpen(view, '飞书聊天记录'), false)
+  const folded = dump(view)
+  assert.ok(folded.includes('飞书聊天记录'))
+  assert.ok(folded.includes('尚未刷新'))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
   await view.unmount()
 })

@@ -4,7 +4,8 @@
 
 - 只监管 `/Users/wdz/.orca/bots/github/scripts/feishu_bridge.py`；**不改** Python 脚本，**不写** bot home 下的任何文件（`topics.json`、`chat-context.md`、队列、日志等保持原样）。
 - 原有链路不变：`lark-cli` 长连接 → 文本/post/image/merge_forward/quote/audio 处理 → 队列 JSON → `orca automations run`（5s 防抖）→ 自动化「飞书消息处理」分拣 → 主题会话回帖 / 更新 `topics.json` / `chat-context.md`；20s 补漏线程仍在 Python 桥里。
-- 插件负责：子进程启动/守护/退避重启/干净退出、预览日志尾部、补漏状态、主题概况、状态栏「飞书: 在线/离线」、面板和两个命令。
+- 插件负责：子进程启动/守护/退避重启/干净退出、预览日志尾部、补漏状态、主题概况、只读的飞书聊天记录、状态栏「飞书: 在线/离线」、面板和两个命令。
+- 面板（0.3.0 起）每个区块都可折叠，默认展开「运行状态」和「飞书聊天记录」，折叠较长的「桥日志尾部」「补漏线程状态」「主题」；折叠时标题栏仍显示一行摘要（状态 + pid、日志大小 + 更新时间、补漏距今、主题数量、聊天条数 + 更新时间）。
 
 > **默认接管 + 冲突保护**：`manageBridge` 默认 `true`，安装/加载插件即表示「由插件管理桥，除非已经有别的桥在跑」。worker 每 2 秒检查 launchd 服务与其它 `feishu_bridge.py` 进程：检测到冲突时**不会**启动自己的桥，面板/状态栏显示冲突（`blocked`）；launchd 停掉后约 2 秒内自动接管。因此**即使 launchd 正在运行，直接安装也是安全的**。若只想观察，可在设置里手动把 `manageBridge` 设为 `false`。
 
@@ -17,8 +18,9 @@ src/supervisor.ts         # 子进程状态机：launchd/其他进程冲突检�
 src/system.ts             # 真实依赖：spawn python、launchctl print、pgrep、进程组信号
 src/settings.ts           # 默认设置（对齐当前 plist）、环境变量构造
 src/files.ts              # 只读解析 feishu-bridge.log / sweep 状态 / topics.json
-src/protocol.ts           # 面板 ↔ worker 协议与快照类型
-src/panel.tsx             # components 面板（无外网）
+src/chat.ts               # 只读聊天记录：调用 lark-cli 拉取最近消息并归一化（不含正文日志）
+src/protocol.ts           # 面板 ↔ worker 协议与快照类型（含 chat 快照）
+src/panel.tsx             # components 面板（可折叠区块 + 聊天记录，无外网）
 src/panel.check.ts        # `orca plugin check` 场景
 src/*.test.ts(x)          # `orca plugin test` 单元/面板测试
 src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需要 node_modules）
@@ -37,12 +39,36 @@ Orca 插件 worker (Node, trusted-worker)
   │    独立进程组（detached）；stdout/stderr 重定向到 logs/feishu-bridge.{out,err}.log（同 plist）
   │    异常退出按 1s→2s→4s→8s→16s→30s 退避重启；稳定运行 30s 后重置退避
   │    deactivate 时对进程组 SIGTERM→（500ms）→SIGKILL，连 lark-cli 消费者一起退出
-  ├─ 面板请求：bridge.status / bridge.restart；worker 在状态或文件变化时 post bridge.changed
+  ├─ 聊天记录（只读）：每 10s 及手动刷新时用 settings 的 PATH/HOME 调用
+  │    lark-cli im +chat-messages-list --as bot --chat-id <ownerChatId>
+  │      --order desc --page-size 30 --no-reactions（10s 超时；失败保留旧数据并显示错误）
+  ├─ 面板请求：bridge.status（可传 { refreshChat: true } 立即拉取聊天）/ bridge.restart；
+  │    worker 在状态、文件或聊天变化时 post bridge.changed
   ├─ 命令：feishu-bridge.restart / feishu-bridge.show-status
   └─ 状态栏：bridge-status（飞书: 在线 / 离线 / 重连中 / 冲突）
 ```
 
-面板显示：运行状态（状态/PID/重启次数/上次退出/下次自动重启/launchd/外部进程/管理开关/botHome/脚本/自动化 ID）、`feishu-bridge.log` 尾部（最多约 8 KiB / 60 行）、`feishu-bridge-sweep.json` 摘要（last_check、距今、是否过期、期望间隔）、`topics.json` 概况（总数/活跃/归档/updated_at + 最近活跃主题）、以及「重启桥」「刷新」按钮。
+面板显示（每个区块都是可点击折叠的 Collapsible，标题栏始终带一行摘要，折叠状态保存在面板本次运行的 atom 中，切换面板/重载后恢复默认）：
+- **运行状态**（默认展开）：状态/PID/重启次数/上次退出/下次自动重启/launchd/外部进程/管理开关/botHome/脚本/自动化 ID；摘要如 `在线 · pid 12345 · 重启 0 次`。
+- **桥日志尾部**（默认折叠）：`feishu-bridge.log` 尾部（最多约 8 KiB / 60 行）；摘要如 `66.9 KiB · 更新于 22:33`。
+- **补漏线程状态**（默认折叠）：`feishu-bridge-sweep.json` 摘要（last_check、距今、是否过期、期望间隔）；摘要如 `正常 · last_check 4 秒前`。
+- **主题**（默认折叠）：`topics.json` 概况（总数/活跃/归档/updated_at + 最近活跃主题）；摘要如 `共 3 个 · 活跃 2 · 归档 1`。
+- **飞书聊天记录**（默认展开）：主人与机器人的私聊最近消息（只读）；摘要如 `30 条 · 更新于 21:29`。
+- 顶部仍有「重启桥」「刷新」（刷新状态/文件快照），聊天区块内另有「刷新聊天」（仅手动触发 lark-cli）。
+
+## 飞书聊天记录（只读，0.3.0）
+
+面板新增「飞书聊天记录」区块，读取 `settings.ownerChatId`（主人私聊 chat id）里最近的飞书 DM 消息：
+
+- **只读且本地**：面板自身不做任何网络请求；worker 用现有 `lark-cli` 二进制（与 Python 桥同一个）执行
+  `lark-cli im +chat-messages-list --as bot --chat-id <ownerChatId> --order desc --page-size 30 --no-reactions`，
+  环境只传 `PATH=settings.pathEnv`、`HOME=settings.homeDir`，10 秒超时，不写 bot home、不改任何消息。
+- **快照归一化**：最多 30 条未删除消息（按时间从旧到新），每条 `{ messageId, time, sender, kind, text, isReply }`：
+  `sender` 为 `owner` / `bot` / 显示名；`kind` 为 `text` / `post` / `other`；控制字符被剥离、空白折叠、正文截断到 500 字符；`other` 类消息（图片/文件等）显示 `[image]` 之类的占位。
+- **刷新节奏**：worker 存活时每 10 秒刷新一次（`CHAT_REFRESH_MS`），也可点区块内「刷新聊天」立即刷新（`bridge.status` 传 `{ refreshChat: true }`）。不会跟随每次 2 秒文件推送调用 lark-cli。
+- **失败容忍**：超时/退出码/JSON 无效/`ok=false` 等只在面板显示一行安全错误（如 `刷新聊天失败：lark-cli 超时（10 秒）`），保留上一次成功的消息与 `fetchedAt`，不会把 stdout/stderr、消息正文或凭据写进插件日志。
+- **渲染**：时间 + 发送者 + 正文的聊天气泡式行；主人右对齐（muted 主题色）、机器人左对齐（accent 主题色 + 边框），仅使用主题变量，无硬编码颜色。
+- **折叠与键盘**：使用 Orca 的 `Collapsible`（标题本身是原生按钮，带 `aria-expanded`，可用 Tab 聚焦、Enter/空格展开/折叠）。
 
 ## 设置项
 
@@ -74,6 +100,7 @@ Orca 插件 worker (Node, trusted-worker)
 4. **绝不操作 launchd**：插件不调用 `launchctl bootstrap/bootout/kickstart`，也不停/重启 launchd 服务；切换和回滚由人按下面步骤执行。
 5. **干净退出**：`deactivate` 时对子进程所在进程组发 SIGTERM（500ms 后 SIGKILL），Python 桥和它启动的 `lark-cli event consume` 一起退出，避免残留消费者。
 6. **不写 bot home**：插件只读 `logs/feishu-bridge.log`、`logs/feishu-bridge-sweep.json`、`feishu/topics.json`；仅当 `manageBridge` 开启（默认）且无冲突时由子进程按原有逻辑写队列/日志，以及父进程把 Python 的 stdout/stderr 追加到原有的 `logs/feishu-bridge.{out,err}.log`（与 plist 的 `StandardOutPath`/`StandardErrorPath` 一致）。
+7. **聊天记录只读且不落日志**：`lark-cli im +chat-messages-list` 只读拉取最近 30 条消息；消息正文仅存在 worker 内存快照并推给面板，不写磁盘、不写插件日志（日志只记录安全错误文本，如 `chat refresh failed: lark-cli 超时（10 秒）`）；错误信息不透传 stdout/stderr；面板不联网、不调用任何网络 API。能力仍只有 `settings:own` + `storage:own`（通过 Node 子进程调用 lark-cli，与现有 supervisor 一致）。
 
 ## 开发与验证（已在本机跑过）
 
@@ -82,20 +109,22 @@ cd /Users/wdz/orca/projects/orca-feishu-bridge   # 或你的工作目录
 
 orca plugin types . --json      # 生成 .orca/types（已 gitignore）
 orca plugin validate . --json   # 应 ok: true，valid: true
-orca plugin test . --json       # node:test 套件（36 个用例，见下）
-orca plugin check . --json      # 渲染 5 个面板场景 + 挂载 worker，应 exit 0、无 warnings
+orca plugin test . --json       # node:test 套件（46 个用例，见下）
+orca plugin check . --json      # 渲染 6 个面板场景 + 挂载 worker，应 exit 0、无 warnings
 orca plugin inspect . --json    # 看贡献项与所需权限（只读）
 
 # 可选类型检查（仓库不提交 node_modules，也不需要 @types/node）：
 npx --yes -p typescript tsc -p .
 ```
 
-2026-12-19 本机结果：`validate` ok；`test` 36 passed / 0 failed（含真实 spawn 测试：在临时 botHome 里启动假 `feishu_bridge.py`，校验 `/usr/bin/python3 -I`、7 个 plist 环境变量、`stop()` 连同子进程一起杀掉进程组，以及缺省 `manageBridge` 时 worker 默认为受管并真正启动桥）；`check` 5 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `loadError`）exit 0、无 warnings；`tsc -p .` 通过。`validate` / `test` / `check` / `inspect` 在本机都不需要审批（不需要 `--approve`）。
+2026-12-19（0.3.0）本机结果：`validate` ok（version 0.3.0）；`test` 46 passed / 0 failed（含聊天归一化/截断/排序/失败保留旧数据/安全错误，临时假 `lark-cli` 校验参数顺序、PATH/HOME 与正文不入日志，以及原有真实 spawn 测试）；`check` 6 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `chatError` / `loadError`）exit 0、无 warnings；`tsc -p .` 通过。`validate` / `test` / `check` / `inspect` 在本机都不需要审批（不需要 `--approve`）。
 
 ## 安装 / 审批命令（默认接管；launchd 在跑时安全显示冲突）
 
 插件是 `trusted-worker`，会跑代码并请求 `settings:own`、`storage:own`，所以安装/加载需要用户审批。**以下命令我没有替你执行**；首次执行会返回 `approval_required`（exit 3），`error.data` 里会给出确切的 `--approve <fingerprint>` 命令和本次授权列表（execution: trusted-worker；capabilities: settings:own、storage:own；contributions: 面板「飞书桥」、命令「飞书桥：重启桥」「飞书桥：查看状态」、状态栏项「飞书: 离线」）。指纹绑定 plugin、版本、文件内容与权限；**不要猜指纹**，改动代码或权限后需要新的指纹。
 
+> **0.3.0 变更**：版本升至 0.3.0，新增可折叠面板区块与只读聊天记录（`settings:own` + `storage:own` 能力不变，仍需新的审批指纹）。`check` 场景新增 `chatError`。
+>
 > **已装过 0.1.0 的注意**：版本 0.2.0 把 `manageBridge` 默认值改为 `true`。从同目录重新安装/更新时，文件内容与版本变化会生成**新的审批指纹**（需要新的 `--approve`）。如果旧版在 Orca Settings 里曾显式保存过 `manageBridge=false`，新版本会继续沿用那个显式 `false`，需要在 Settings 里打开「接管飞书桥」或重置该项；若之前只是默认值（没手动改过），升级后即为 `true`。
 >
 > 安装/启用后如果 launchd 仍在运行：插件检测到冲突，**不会**启动自己的桥，面板/状态栏显示 `未启动` / `飞书: 冲突`（不会双开）。停掉 launchd（见下一节）后约 2 秒内自动接管。
@@ -195,7 +224,9 @@ orca plugin enable local.feishu-bridge --json
 - **launchd 检测仅 macOS**：非 darwin 平台直接视为“无 launchd”。`launchctl print` 失败（超时等无法确认）时按冲突处理，不启动桥。
 - **冲突检测方式**：`pgrep -f <scriptPath>` 按命令行子串匹配；如果其他无关进程命令行恰好包含该脚本路径会误报冲突（偏安全）。
 - **面板刷新**：文件变化由 worker 每 2s `stat` 比较 mtime/size 后通过 `bridge.changed` 推送；面板自身不轮询、不联网。日志尾部最多读末尾约 8 KiB / 60 行（受 Orca 单文本 16 KiB 限制）。
-- **设置修改入口**：面板只读设置；只能在 Orca Settings → Plugins → 飞书桥 修改（修改后 worker 收到 `settings.onDidChange` 重新加载并 reconcile）。
+- **设置修改入口**：面板只读设置；只能在 Orca Settings → Plugins → 飞书桥 修改（修改后 worker 收到 `settings.onDidChange` 重新加载并 reconcile；`ownerChatId`/`homeDir`/`pathEnv` 变化会立即清空并重新拉取聊天）。
+- **聊天记录依赖 lark-cli**：需要 `pathEnv` 能找到 `lark-cli`、`homeDir` 下已有 bot 凭据且网络正常；不可用时面板保留上次成功数据并显示安全错误。单次调用 10 秒超时，只拉最近 30 条（每条正文最多 500 字符），不做搜索/翻页/发送；`lark-cli` 的子进程环境也只传 `PATH`/`HOME`。
+- **折叠状态**：保存在面板本次运行的 atom 中，关闭/重载面板后恢复默认（运行状态、聊天记录展开；日志尾部、补漏、主题折叠）；如需持久化可后续改为 `persist` atom。
 - **子进程环境**：只传 plist 列出的 7 个环境变量，不继承 Orca worker 的其它环境变量；`cwd` 设为 `botHome`。
 - **审批**：`orca plugin install` / `dev load` 需要用户按 Orca 给出的指纹批准；代码或权限变化会产生新指纹。
 

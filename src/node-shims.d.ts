@@ -50,6 +50,7 @@ declare module 'node:fs' {
     mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
     mkdtemp(prefix: string): Promise<string>
     rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+    chmod(path: string, mode: number): Promise<void>
   }
   export function openSync(path: string, flags: string): number
   export function closeSync(fd: number): void
@@ -58,6 +59,9 @@ declare module 'node:fs' {
 declare module 'node:child_process' {
   export interface ExecFileOptions {
     timeout?: number
+    env?: Record<string, string>
+    maxBuffer?: number
+    encoding?: string
   }
   export function execFile(
     command: string,

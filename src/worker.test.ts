@@ -8,6 +8,8 @@ import * as main from './worker'
 const CAPS = ['settings:own', 'storage:own'] as const
 const COMMANDS = ['feishu-bridge.restart', 'feishu-bridge.show-status'] as const
 const SLEEP_SCRIPT = 'import time\ntime.sleep(60)\n'
+const NO_LARK_PATH = '/tmp/orca-feishu-worker-no-bin'
+const NO_LARK_HOME = '/tmp/orca-feishu-worker-no-home'
 
 async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
   const start = Date.now()
@@ -70,7 +72,9 @@ test('explicit manageBridge=false reports a disabled snapshot and refuses restar
       botHome,
       manageBridge: false,
       launchdLabel: 'com.example.orca-feishu-test-none',
-      sweepSeconds: 20
+      sweepSeconds: 20,
+      pathEnv: NO_LARK_PATH,
+      homeDir: NO_LARK_HOME
     },
     storage: { stats: { restarts: 2, lastExit: { code: 1, signal: null, at: 1000 } } }
   })
@@ -143,7 +147,9 @@ test('missing manageBridge setting defaults to managed and starts a harmless bri
     capabilities: [...CAPS],
     settings: {
       botHome,
-      launchdLabel: 'com.example.orca-feishu-test-none'
+      launchdLabel: 'com.example.orca-feishu-test-none',
+      pathEnv: NO_LARK_PATH,
+      homeDir: NO_LARK_HOME
     }
   })
   const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
@@ -175,7 +181,13 @@ test('reports missing files gracefully', async () => {
   const botHome = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-empty-'))
   const host = mockHost({
     capabilities: [...CAPS],
-    settings: { botHome, manageBridge: false, launchdLabel: 'com.example.orca-feishu-test-none' }
+    settings: {
+      botHome,
+      manageBridge: false,
+      launchdLabel: 'com.example.orca-feishu-test-none',
+      pathEnv: NO_LARK_PATH,
+      homeDir: NO_LARK_HOME
+    }
   })
   const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
   try {
@@ -193,13 +205,159 @@ test('reports missing files gracefully', async () => {
   }
 })
 
+test('fetches chat history via lark-cli, keeps old data on failure and supports manual refresh', async () => {
+  const botHome = await makeBotHome()
+  const binDir = path.join(botHome, 'bin')
+  const homeDir = path.join(botHome, 'home')
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(homeDir, { recursive: true })
+  const responseFile = path.join(botHome, 'response.json')
+  const argsFile = path.join(botHome, 'args.txt')
+  const script = [
+    '#!/bin/sh',
+    `printf '%s\\n' "$@" > '${argsFile}'`,
+    `/bin/cat '${responseFile}'`
+  ].join('\n')
+  await fs.writeFile(path.join(binDir, 'lark-cli'), script, 'utf8')
+  await fs.chmod(path.join(binDir, 'lark-cli'), 0o755)
+  const body = '这是不应出现在日志里的消息正文'
+  await fs.writeFile(
+    responseFile,
+    JSON.stringify({
+      ok: true,
+      data: {
+        messages: [
+          {
+            message_id: 'om_1',
+            create_time: '2026-12-19 21:20',
+            content: '第一条消息',
+            msg_type: 'text',
+            deleted: false,
+            sender: { name: '主人', sender_type: 'user' }
+          },
+          {
+            message_id: 'om_2',
+            create_time: '2026-12-19 21:21',
+            content: body,
+            msg_type: 'post',
+            deleted: false,
+            parent_id: 'om_1',
+            sender: { name: '小智的助理', sender_type: 'app' }
+          },
+          {
+            message_id: 'om_3',
+            create_time: '2026-12-19 21:22',
+            content: '已删除',
+            msg_type: 'text',
+            deleted: true,
+            sender: { sender_type: 'user' }
+          }
+        ]
+      }
+    }),
+    'utf8'
+  )
+  const host = mockHost({
+    capabilities: [...CAPS],
+    settings: {
+      botHome,
+      manageBridge: false,
+      launchdLabel: 'com.example.orca-feishu-test-none',
+      ownerChatId: 'oc_worker_chat',
+      pathEnv: binDir,
+      homeDir
+    }
+  })
+  const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
+  try {
+    await waitFor(async () => {
+      const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+      return snapshot.chat.fetchedAt !== null
+    })
+    let snapshot: BridgeSnapshot = await worker.request('bridge.status')
+    assert.equal(snapshot.chat.chatId, 'oc_worker_chat')
+    assert.equal(snapshot.chat.error, null)
+    assert.deepEqual(
+      snapshot.chat.messages.map((m) => m.messageId),
+      ['om_1', 'om_2']
+    )
+    assert.equal(snapshot.chat.messages[0].sender, 'owner')
+    assert.equal(snapshot.chat.messages[1].sender, 'bot')
+    assert.equal(snapshot.chat.messages[1].kind, 'post')
+    assert.equal(snapshot.chat.messages[1].text, body)
+    assert.equal(snapshot.chat.messages[1].isReply, true)
+    const args = (await fs.readFile(argsFile, 'utf8')).trim().split('\n')
+    assert.ok(args.includes('--chat-id'))
+    assert.ok(args.includes('oc_worker_chat'))
+    assert.ok(args.includes('--no-reactions'))
+
+    // Logs never contain message bodies, only safe chat errors.
+    assert.ok(!worker.logs.join('\n').includes(body))
+    assert.ok(!worker.logs.join('\n').includes('第一条消息'))
+
+    // Manual refresh through bridge.status picks up new data.
+    await fs.writeFile(
+      responseFile,
+      JSON.stringify({
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: 'om_2',
+              create_time: '2026-12-19 21:21',
+              content: body,
+              msg_type: 'post',
+              deleted: false,
+              sender: { sender_type: 'app' }
+            },
+            {
+              message_id: 'om_4',
+              create_time: '2026-12-19 21:23',
+              content: '刷新后的新消息',
+              msg_type: 'text',
+              deleted: false,
+              sender: { sender_type: 'user' }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    )
+    snapshot = await worker.request('bridge.status', { refreshChat: true })
+    assert.equal(snapshot.chat.error, null)
+    assert.deepEqual(
+      snapshot.chat.messages.map((m) => m.messageId),
+      ['om_2', 'om_4']
+    )
+
+    // A failing lark-cli keeps the previous messages and reports a safe error.
+    await fs.writeFile(responseFile, 'not json', 'utf8')
+    const failed = await worker.request('bridge.status', { refreshChat: true })
+    assert.equal(failed.chat.error, 'lark-cli 返回不是合法 JSON')
+    assert.deepEqual(
+      failed.chat.messages.map((m) => m.messageId),
+      ['om_2', 'om_4']
+    )
+    assert.ok(failed.chat.fetchedAt !== null)
+    const logText = worker.logs.join('\n')
+    assert.ok(logText.includes('chat refresh failed: lark-cli 返回不是合法 JSON'))
+    assert.ok(!logText.includes(body))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await fs.rm(botHome, { recursive: true, force: true })
+  }
+})
+
 test('deactivate is idempotent', async () => {
   const host = mockHost({
     capabilities: [...CAPS],
     settings: {
       botHome: '/tmp/orca-feishu-nonexistent',
       manageBridge: false,
-      launchdLabel: 'com.example.orca-feishu-test-none'
+      launchdLabel: 'com.example.orca-feishu-test-none',
+      pathEnv: NO_LARK_PATH,
+      homeDir: NO_LARK_HOME
     }
   })
   const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
