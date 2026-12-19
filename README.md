@@ -1,3 +1,204 @@
 # orca-feishu-bridge
 
-Orca plugin wrapping the local Feishu bridge (小智的助理).
+把现有飞书桥（小智的助理）的 **launchd 常驻层** 换成 Orca 插件（`trusted-worker`）的第一版 MVP。
+
+- 只监管 `/Users/wdz/.orca/bots/github/scripts/feishu_bridge.py`；**不改** Python 脚本，**不写** bot home 下的任何文件（`topics.json`、`chat-context.md`、队列、日志等保持原样）。
+- 原有链路不变：`lark-cli` 长连接 → 文本/post/image/merge_forward/quote/audio 处理 → 队列 JSON → `orca automations run`（5s 防抖）→ 自动化「飞书消息处理」分拣 → 主题会话回帖 / 更新 `topics.json` / `chat-context.md`；20s 补漏线程仍在 Python 桥里。
+- 插件负责：子进程启动/守护/退避重启/干净退出、预览日志尾部、补漏状态、主题概况、状态栏「飞书: 在线/离线」、面板和两个命令。
+
+> **默认安全**：`manageBridge` 默认 `false`。插件加载后只观察（读取日志/状态、探测 launchd），**不会**自动启动自己的桥，因此可以放心先安装、再按下面的步骤切换。
+
+## 目录
+
+```
+orca-plugin.json          # manifest（trusted-worker，panel + commands + statusBar + settings）
+src/worker.ts             # activate(orca)/deactivate()：监管、面板请求、命令、状态栏、设置变更
+src/supervisor.ts         # 子进程状态机：launchd/其他进程冲突检查、退避重启、SIGTERM→SIGKILL
+src/system.ts             # 真实依赖：spawn python、launchctl print、pgrep、进程组信号
+src/settings.ts           # 默认设置（对齐当前 plist）、环境变量构造
+src/files.ts              # 只读解析 feishu-bridge.log / sweep 状态 / topics.json
+src/protocol.ts           # 面板 ↔ worker 协议与快照类型
+src/panel.tsx             # components 面板（无外网）
+src/panel.check.ts        # `orca plugin check` 场景
+src/*.test.ts(x)          # `orca plugin test` 单元/面板测试
+src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需要 node_modules）
+```
+
+## 工作方式
+
+```
+Orca 插件 worker (Node, trusted-worker)
+  ├─ 设置 settings:own（manageBridge 默认 false）
+  ├─ 冲突检查（每 2s，只读）：launchctl print gui/<uid>/<launchdLabel> + pgrep -f <scriptPath>
+  ├─ manageBridge=true 且无冲突时 spawn：
+  │    /usr/bin/python3 -I <botHome>/scripts/feishu_bridge.py
+  │    env 与 plist 完全一致（FEISHU_AUTOMATION_ID / FEISHU_DEBOUNCE_SECONDS /
+  │    FEISHU_OWNER_CHAT_ID / FEISHU_SWEEP_SECONDS / HOME / ORCA_CLI_COMMAND / PATH）
+  │    独立进程组（detached）；stdout/stderr 重定向到 logs/feishu-bridge.{out,err}.log（同 plist）
+  │    异常退出按 1s→2s→4s→8s→16s→30s 退避重启；稳定运行 30s 后重置退避
+  │    deactivate 时对进程组 SIGTERM→（500ms）→SIGKILL，连 lark-cli 消费者一起退出
+  ├─ 面板请求：bridge.status / bridge.restart；worker 在状态或文件变化时 post bridge.changed
+  ├─ 命令：feishu-bridge.restart / feishu-bridge.show-status
+  └─ 状态栏：bridge-status（飞书: 在线 / 离线 / 重连中 / 冲突）
+```
+
+面板显示：运行状态（状态/PID/重启次数/上次退出/下次自动重启/launchd/外部进程/管理开关/botHome/脚本/自动化 ID）、`feishu-bridge.log` 尾部（最多约 8 KiB / 60 行）、`feishu-bridge-sweep.json` 摘要（last_check、距今、是否过期、期望间隔）、`topics.json` 概况（总数/活跃/归档/updated_at + 最近活跃主题）、以及「重启桥」「刷新」按钮。
+
+## 设置项
+
+在 Orca **Settings → Plugins → 飞书桥** 中修改（worker 通过 `settings:own` 读取；默认值等于当前 launchd plist 的值）：
+
+| key | 默认值 | 说明 |
+|---|---|---|
+| `manageBridge` | `false` | 是否由插件启动并守护桥。**默认关闭**；切换前必须先停 launchd。 |
+| `botHome` | `/Users/wdz/.orca/bots/github` | 机器人目录（脚本、logs、feishu/）。 |
+| `launchdLabel` | `com.xiaozhi.feishu-bridge` | 用于冲突检测的 launchd 服务标签；插件只读 `launchctl print`，绝不 bootstrap/bootout。 |
+| `automationId` | `bfddeffe-45c8-4107-97ab-09f6b9ebf351` | `FEISHU_AUTOMATION_ID` |
+| `ownerChatId` | `oc_cfd5693fa6af5ee498bc1c1fc73a7674` | `FEISHU_OWNER_CHAT_ID` |
+| `debounceSeconds` | `5` | `FEISHU_DEBOUNCE_SECONDS` |
+| `sweepSeconds` | `20` | `FEISHU_SWEEP_SECONDS`（0 关闭补漏） |
+| `orcaCliCommand` | `/usr/local/bin/orca` | `ORCA_CLI_COMMAND` |
+| `homeDir` | `/Users/wdz` | `HOME` |
+| `pathEnv` | `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` | `PATH`（需包含 lark-cli） |
+
+能力只用两项：`settings:own`、`storage:own`（持久化重启次数 `stats`）。不需要 `secrets:own`，不调用工作区/终端/网络 API。
+
+## 安全设计（避免两条桥抢同一个飞书长连接）
+
+1. **默认不接管**：`manageBridge` 默认 `false`，且代码里 `normalizeSettings` 只有明确 `true` 才视为开启（缺失或类型错误一律按 `false`）。加载/安装插件本身不会影响正在运行的 launchd 桥。
+2. **冲突即拒绝启动**：即使 `manageBridge=true`，每 2 秒和每次手动重启前都会：
+   - `launchctl print gui/<uid>/<launchdLabel>` 检查服务是否已加载（已加载或检查失败都视为冲突，宁可不动）；
+   - `pgrep -f <botHome>/scripts/feishu_bridge.py` 检查是否有非本插件子进程的桥进程。
+   任一命中 → 状态 `blocked`（面板/状态栏显示冲突，重启按钮禁用），不 spawn。
+3. **有冲突时让出**：若 launchd 在插件子进程运行期间被重新加载，或出现其他桥进程，插件在下一轮检测（≤2s）停止**自己的**子进程，让位于外部桥。
+4. **绝不操作 launchd**：插件不调用 `launchctl bootstrap/bootout/kickstart`，也不停/重启 launchd 服务；切换和回滚由人按下面步骤执行。
+5. **干净退出**：`deactivate` 时对子进程所在进程组发 SIGTERM（500ms 后 SIGKILL），Python 桥和它启动的 `lark-cli event consume` 一起退出，避免残留消费者。
+6. **不写 bot home**：插件只读 `logs/feishu-bridge.log`、`logs/feishu-bridge-sweep.json`、`feishu/topics.json`；仅当 `manageBridge=true` 时由子进程按原有逻辑写队列/日志，以及父进程把 Python 的 stdout/stderr 追加到原有的 `logs/feishu-bridge.{out,err}.log`（与 plist 的 `StandardOutPath`/`StandardErrorPath` 一致）。
+
+## 开发与验证（已在本机跑过）
+
+```sh
+cd /Users/wdz/orca/projects/orca-feishu-bridge   # 或你的工作目录
+
+orca plugin types . --json      # 生成 .orca/types（已 gitignore）
+orca plugin validate . --json   # 应 ok: true，valid: true
+orca plugin test . --json       # node:test 套件（36 个用例，见下）
+orca plugin check . --json      # 渲染 5 个面板场景 + 挂载 worker，应 exit 0、无 warnings
+orca plugin inspect . --json    # 看贡献项与所需权限（只读）
+
+# 可选类型检查（仓库不提交 node_modules，也不需要 @types/node）：
+npx --yes -p typescript tsc -p .
+```
+
+2026-12-19 本机结果：`validate` ok；`test` 36 passed / 0 failed（含一个真实 spawn 测试：在临时 botHome 里启动假 `feishu_bridge.py`，校验 `/usr/bin/python3 -I`、7 个 plist 环境变量、并验证 `stop()` 会连同其子进程一起杀掉进程组）；`check` 5 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `loadError`）exit 0、无 warnings；`tsc -p .` 通过。`validate` / `test` / `check` / `inspect` 在本机都不需要审批（不需要 `--approve`）。
+
+## 安装 / 审批命令（**不要与 launchd 同时开启 manageBridge**）
+
+插件是 `trusted-worker`，会跑代码并请求 `settings:own`、`storage:own`，所以安装/加载需要用户审批。**以下命令我没有替你执行**；首次执行会返回 `approval_required`（exit 3），`error.data` 里会给出确切的 `--approve <fingerprint>` 命令和本次授权列表（execution: trusted-worker；capabilities: settings:own、storage:own；contributions: 面板「飞书桥」、命令「飞书桥：重启桥」「飞书桥：查看状态」、状态栏项「飞书: 离线」）。指纹绑定 plugin、版本、文件内容与权限；**不要猜指纹**，改动代码或权限后需要新的指纹。
+
+方式 A：从文件夹作为开发插件加载（试用推荐；改代码会自动重载）：
+
+```sh
+orca plugin dev load /Users/wdz/orca/projects/orca-feishu-bridge --json
+# -> approval_required，error.data 里给出下一步，例如：
+orca plugin dev load /Users/wdz/orca/projects/orca-feishu-bridge --approve <fingerprint-from-error-data> --json
+orca plugin open local.feishu-bridge --panel status
+```
+
+方式 B：从文件夹安装为插件（pluginKey 为 `local.feishu-bridge`）：
+
+```sh
+orca plugin install /Users/wdz/orca/projects/orca-feishu-bridge --json
+# -> approval_required（exit 3）；确认 error.data 里列出的授权项后再执行它给出的命令：
+orca plugin install /Users/wdz/orca/projects/orca-feishu-bridge --approve <fingerprint-from-error-data> --json
+orca plugin list --json
+# 如安装后未启用：
+orca plugin enable local.feishu-bridge --json
+```
+
+从 Git 仓库安装时 publisher 会是仓库 owner，pluginKey 为 `<owner>.feishu-bridge`，其余相同。安装/启用后先看面板：此时 `manageBridge=false`，应显示「在线 (launchd)」（如果 launchd 正在跑）或「离线」。
+
+## 切换步骤：launchd → 插件托管
+
+> 原则：**先停 launchd，确认没有残留 `feishu_bridge.py`，再打开 `manageBridge`。** 顺序反了也不会双开（插件会显示冲突并拒绝启动），但最干净的做法是先停后开。
+
+1. 记录切换前状态：
+
+   ```sh
+   launchctl print gui/$(id -u)/com.xiaozhi.feishu-bridge | head -20
+   pgrep -fl feishu_bridge.py
+   ```
+
+2. 按上一节安装并启用插件（默认 `manageBridge=false`，可安全在 launchd 运行时进行）。打开面板确认看到 `在线 (launchd)`。
+
+3. 停掉 launchd 服务（由人执行；插件不会替你做）：
+
+   ```sh
+   launchctl bootout gui/$(id -u)/com.xiaozhi.feishu-bridge
+   ```
+
+   确认干净：
+
+   ```sh
+   launchctl print gui/$(id -u)/com.xiaozhi.feishu-bridge   # 应失败/找不到服务
+   pgrep -fl feishu_bridge.py                                # 应无输出
+   ```
+
+   > 注意：plist 有 `KeepAlive=true`，`launchctl kill` 会被 launchd 重新拉起；要停就用 `bootout`。
+
+4. 在 Orca **Settings → Plugins → 飞书桥** 打开 **「接管飞书桥（管理进程）」**（`manageBridge=true`）。worker 会在 ≤2 秒内检测到 launchd 已卸载并启动：
+
+   - 状态栏变为 `飞书: 在线`；
+   - 面板「运行状态」显示 `运行中 · pid <pid>`、「重启次数」、launchd 未加载；
+   - 日志尾部出现 `bridge starting` / `consumer started pid=...`；
+   - 补漏 `last_check` 持续刷新，主题统计正常。
+
+5. 验证链路：给机器人（小智的助理）发一条飞书消息，确认收到 OnIt 表情、队列出现 JSON、自动化「飞书消息处理」运行并回帖到飞书。
+
+6. 若第 3 步忘了停 launchd 就直接打开 `manageBridge`：面板显示「未启动 · launchd 服务仍在加载」，状态栏 `飞书: 冲突`，「重启桥」禁用；不会启动第二条长连接。按第 3 步 `bootout` 后插件会自动开始守护。
+
+## 回滚：插件 → launchd
+
+1. 先让插件停掉自己的桥（任选其一）：
+   - 在 **Settings → Plugins → 飞书桥** 关闭 `manageBridge`（插件保持启用但不再 spawn，状态栏变离线）；
+   - 或禁用插件：`orca plugin disable local.feishu-bridge --json`（`deactivate` 会停止子进程组）。
+
+   等 1–2 秒后确认：
+
+   ```sh
+   pgrep -fl feishu_bridge.py    # 应无输出
+   ```
+
+2. 重新交给 launchd：
+
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.xiaozhi.feishu-bridge.plist
+   launchctl print gui/$(id -u)/com.xiaozhi.feishu-bridge | head -20
+   pgrep -fl feishu_bridge.py
+   ```
+
+3. 发一条飞书消息验证回复链路。之后可以按需 `orca plugin dev unload <dir>` / `orca plugin uninstall local.feishu-bridge`。
+
+> 如果只想暂时停一下：`bootout` → 测试完 `bootstrap` 即可，插件保持 `manageBridge=false` 时只观察不干预。
+
+## 已知限制
+
+- **只替换 launchd 层**：Python 桥、`topics.json`/`chat-context.md`、Orca 自动化「飞书消息处理」及其 prompt、主题路由 v1/v2 均未改动；面板只读展示，不能改队列/主题。
+- **不自动管理 launchd**：不调用 `launchctl bootstrap/bootout`，切换/回滚需要人执行上面命令。
+- **异常崩溃残留**：正常禁用/退出会 SIGTERM→SIGKILL 整个进程组；但若 Orca 进程被 `SIGKILL` 或崩溃，detached 的 Python 子进程可能短暂/长期残留。此时再次启用插件会因 `pgrep` 检测到“其他桥进程”而拒绝启动（不会双开）；用 `pgrep -fl feishu_bridge.py` 找到后手动 `kill <pid>`，或直接按回滚步骤交回 launchd。
+- **状态栏「在线」的判定**：仅表示插件子进程存活，或检测到 launchd/外部桥进程；不等于 `lark-cli` 长连接此刻一定健康（长连接会约每小时超时重连，由补漏线程兜底）。看日志尾部可确认 `consumer started`/`consumer exited`。
+- **launchd 检测仅 macOS**：非 darwin 平台直接视为“无 launchd”。`launchctl print` 失败（超时等无法确认）时按冲突处理，不启动桥。
+- **冲突检测方式**：`pgrep -f <scriptPath>` 按命令行子串匹配；如果其他无关进程命令行恰好包含该脚本路径会误报冲突（偏安全）。
+- **面板刷新**：文件变化由 worker 每 2s `stat` 比较 mtime/size 后通过 `bridge.changed` 推送；面板自身不轮询、不联网。日志尾部最多读末尾约 8 KiB / 60 行（受 Orca 单文本 16 KiB 限制）。
+- **设置修改入口**：面板只读设置；只能在 Orca Settings → Plugins → 飞书桥 修改（修改后 worker 收到 `settings.onDidChange` 重新加载并 reconcile）。
+- **子进程环境**：只传 plist 列出的 7 个环境变量，不继承 Orca worker 的其它环境变量；`cwd` 设为 `botHome`。
+- **审批**：`orca plugin install` / `dev load` 需要用户按 Orca 给出的指纹批准；代码或权限变化会产生新指纹。
+
+## 后续方向（不碰主题路由）
+
+后续可以在插件 worker 侧叠加 williamscohen.feishu-bridge 风格的能力，保持现有 Python 桥/队列/自动化/主题路由不动，只作为旁路扩展：
+
+- **Needs you 决策卡片**：worker 读取队列/自动化状态或接收桥的旁路信号，用 `lark-cli` 发交互卡片（按钮/选择），用户点选后把结果写成队列输入或调用自动化，实现“需要你拍板”的阻塞点。
+- **异步 push-back**：长耗时任务完成后主动向飞书会话推送结果（卡片或 markdown），不要求用户等在会话里。
+- **Card 2.0**：统一用新版卡片 JSON/渲染发送状态、决策与结果；可与现有 `lark-cli im +messages-send --markdown @file` 回复并存。
+- 这些都只需在插件 worker 增加命令/请求和少量飞书调用（届时再评估是否需要 `terminal:send` 或本地 socket 与运行中的 Orca/自动化交互），**不需要改动 `topics.json`、分拣器 prompt 或主题会话的路由逻辑**。

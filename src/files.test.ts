@@ -1,0 +1,174 @@
+import { promises as fs } from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { assert, test } from 'orca/testing'
+import {
+  botFilePaths,
+  readBotFiles,
+  readFileSignature,
+  readLogTail,
+  readSweepState,
+  readTopics
+} from './files'
+import { DEFAULT_SETTINGS, type BridgeSettings } from './settings'
+
+async function makeTempHome(): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-files-'))
+}
+
+test('readLogTail returns the last lines and handles missing files', async () => {
+  const dir = await makeTempHome()
+  try {
+    const file = path.join(dir, 'feishu-bridge.log')
+    const missing = await readLogTail(file)
+    assert.equal(missing.exists, false)
+    assert.equal(missing.tail, '')
+    assert.equal(missing.error, null)
+
+    const lines = Array.from({ length: 20 }, (_, i) => `2026-12-19 10:00:${String(i).padStart(2, '0')} line ${i}`)
+    await fs.writeFile(file, `${lines.join('\n')}\n`, 'utf8')
+    const view = await readLogTail(file, 10000, 5)
+    assert.equal(view.exists, true)
+    assert.equal(view.error, null)
+    assert.equal(view.size > 0, true)
+    assert.deepEqual(view.tail.split('\n'), lines.slice(-5))
+    assert.equal(typeof view.mtimeMs, 'number')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readLogTail truncates by byte budget without breaking lines', async () => {
+  const dir = await makeTempHome()
+  try {
+    const file = path.join(dir, 'log')
+    const lines = Array.from({ length: 50 }, (_, i) => `entry-${i}-${'x'.repeat(40)}`)
+    await fs.writeFile(file, `${lines.join('\n')}\n`, 'utf8')
+    const view = await readLogTail(file, 200, 100)
+    const got = view.tail.split('\n')
+    assert.equal(got[got.length - 1], lines[lines.length - 1])
+    assert.ok(got.every((line) => lines.includes(line)), 'no partial first line')
+    assert.ok(view.tail.length < 300)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readSweepState parses last_check, age and staleness', async () => {
+  const dir = await makeTempHome()
+  try {
+    const file = path.join(dir, 'feishu-bridge-sweep.json')
+    const now = 1_800_000_000_000
+    const missing = await readSweepState(file, 20, now)
+    assert.equal(missing.exists, false)
+    assert.equal(missing.stale, false)
+    assert.equal(missing.ageSeconds, null)
+
+    await fs.writeFile(file, JSON.stringify({ last_check: now / 1000 - 5 }), 'utf8')
+    const fresh = await readSweepState(file, 20, now)
+    assert.equal(fresh.exists, true)
+    assert.equal(fresh.lastCheckMs, now - 5000)
+    assert.equal(Math.round(fresh.ageSeconds ?? -1), 5)
+    assert.equal(fresh.stale, false)
+
+    await fs.writeFile(file, JSON.stringify({ last_check: now / 1000 - 120 }), 'utf8')
+    const stale = await readSweepState(file, 20, now)
+    assert.equal(stale.stale, true)
+
+    // Sweep disabled (FEISHU_SWEEP_SECONDS=0): old last_check is not flagged stale.
+    const disabled = await readSweepState(file, 0, now)
+    assert.equal(disabled.stale, false)
+
+    await fs.writeFile(file, '{not json', 'utf8')
+    const broken = await readSweepState(file, 20, now)
+    assert.equal(broken.exists, true)
+    assert.ok(broken.error)
+
+    await fs.writeFile(file, JSON.stringify({}), 'utf8')
+    const noField = await readSweepState(file, 20, now)
+    assert.equal(noField.exists, true)
+    assert.ok(noField.error)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readTopics counts active and archived topics and lists recent ones', async () => {
+  const dir = await makeTempHome()
+  try {
+    const file = path.join(dir, 'topics.json')
+    const missing = await readTopics(file)
+    assert.equal(missing.exists, false)
+    assert.equal(missing.total, 0)
+    assert.deepEqual(missing.recent, [])
+
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        updated_at: '2026-12-19T21:14:03',
+        topics: [
+          { slug: 'old', name: '旧主题', archived: true, last_active: '2026-12-10T13:18:37' },
+          { slug: 'b', name: '主题 B', archived: false, last_active: '2026-12-18T10:00:00' },
+          { slug: 'a', name: '主题 A', archived: false, last_active: '2026-12-19T09:00:00' },
+          { slug: 'c', archived: false, last_active: '2026-12-17T09:00:00' }
+        ]
+      }),
+      'utf8'
+    )
+    const view = await readTopics(file)
+    assert.equal(view.exists, true)
+    assert.equal(view.error, null)
+    assert.equal(view.total, 4)
+    assert.equal(view.active, 3)
+    assert.equal(view.archived, 1)
+    assert.equal(view.updatedAt, '2026-12-19T21:14:03')
+    assert.deepEqual(
+      view.recent.map((t) => t.slug),
+      ['a', 'b', 'c']
+    )
+    assert.equal(view.recent[0].name, '主题 A')
+    assert.equal(view.recent[2].name, 'c')
+
+    await fs.writeFile(file, '{"version":1}', 'utf8')
+    const noTopics = await readTopics(file)
+    assert.equal(noTopics.exists, true)
+    assert.ok(noTopics.error)
+
+    await fs.writeFile(file, 'broken', 'utf8')
+    const broken = await readTopics(file)
+    assert.equal(broken.exists, true)
+    assert.ok(broken.error)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readBotFiles and readFileSignature use botHome paths', async () => {
+  const dir = await makeTempHome()
+  try {
+    const settings: BridgeSettings = { ...DEFAULT_SETTINGS, botHome: dir, sweepSeconds: 20 }
+    const paths = botFilePaths(settings)
+    assert.equal(paths.log, path.join(dir, 'logs', 'feishu-bridge.log'))
+    assert.equal(paths.sweep, path.join(dir, 'logs', 'feishu-bridge-sweep.json'))
+    assert.equal(paths.topics, path.join(dir, 'feishu', 'topics.json'))
+    await fs.mkdir(path.join(dir, 'logs'), { recursive: true })
+    await fs.mkdir(path.join(dir, 'feishu'), { recursive: true })
+    const now = Date.now()
+    await fs.writeFile(paths.log, 'hello\nworld\n', 'utf8')
+    await fs.writeFile(paths.sweep, JSON.stringify({ last_check: now / 1000 }), 'utf8')
+    await fs.writeFile(paths.topics, JSON.stringify({ topics: [] }), 'utf8')
+
+    const files = await readBotFiles(settings, now)
+    assert.equal(files.log.tail, 'hello\nworld')
+    assert.equal(files.sweep.exists, true)
+    assert.equal(files.topics.exists, true)
+
+    const sig1 = await readFileSignature(settings)
+    await fs.appendFile(paths.log, 'again\n', 'utf8')
+    const sig2 = await readFileSignature(settings)
+    assert.notEqual(sig1, sig2)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
