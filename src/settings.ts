@@ -17,8 +17,9 @@ export interface BridgeSettings {
 /** Defaults mirror the current launchd plist and bot home on this machine. */
 export const DEFAULT_SETTINGS: BridgeSettings = {
   botHome: '/Users/wdz/.orca/bots/github',
-  // Safe default: observe only. The user flips this on after booting out launchd.
-  manageBridge: false,
+  // Installing the plugin means "manage the bridge unless something else already does":
+  // the supervisor still refuses to spawn while launchd or another bridge process is present.
+  manageBridge: true,
   launchdLabel: 'com.xiaozhi.feishu-bridge',
   automationId: 'bfddeffe-45c8-4107-97ab-09f6b9ebf351',
   ownerChatId: 'oc_cfd5693fa6af5ee498bc1c1fc73a7674',
@@ -42,7 +43,7 @@ export function childArgs(botHome: string): string[] {
 
 /**
  * Normalize whatever `settings.get()` returned. Missing or mistyped values fall back to the
- * safe defaults, in particular `manageBridge: false` unless the user explicitly set true.
+ * defaults: `manageBridge` is true unless the person explicitly set the boolean to false.
  */
 export function normalizeSettings(raw: Record<string, unknown> | null | undefined): BridgeSettings {
   const r = raw ?? {}
@@ -57,7 +58,7 @@ export function normalizeSettings(raw: Record<string, unknown> | null | undefine
   }
   return {
     botHome: str('botHome', DEFAULT_SETTINGS.botHome),
-    manageBridge: r.manageBridge === true,
+    manageBridge: typeof r.manageBridge === 'boolean' ? r.manageBridge : DEFAULT_SETTINGS.manageBridge,
     launchdLabel: str('launchdLabel', DEFAULT_SETTINGS.launchdLabel),
     automationId: str('automationId', DEFAULT_SETTINGS.automationId),
     ownerChatId: str('ownerChatId', DEFAULT_SETTINGS.ownerChatId),

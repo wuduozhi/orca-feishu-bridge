@@ -22,7 +22,7 @@ export const FIXTURE_NOW = 1_797_687_000_000 // 2026-12-19 21:30:00 +08:00
 export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
   const now = options.now ?? FIXTURE_NOW
   const botHome = options.botHome ?? '/Users/wdz/.orca/bots/github'
-  const manageBridge = options.manageBridge ?? false
+  const manageBridge = options.manageBridge ?? true
   const state = options.state ?? (manageBridge ? 'running' : 'disabled')
   const launchdLoaded = options.launchdLoaded ?? false
   const pid = options.pid === undefined ? (state === 'running' ? 12345 : null) : options.pid

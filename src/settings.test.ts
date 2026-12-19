@@ -8,9 +8,9 @@ import {
   scriptPathFor
 } from './settings'
 
-test('defaults mirror the launchd plist', () => {
+test('defaults mirror the launchd plist and manage the bridge by default', () => {
   assert.equal(DEFAULT_SETTINGS.botHome, '/Users/wdz/.orca/bots/github')
-  assert.equal(DEFAULT_SETTINGS.manageBridge, false)
+  assert.equal(DEFAULT_SETTINGS.manageBridge, true)
   assert.equal(DEFAULT_SETTINGS.launchdLabel, 'com.xiaozhi.feishu-bridge')
   assert.equal(PYTHON_COMMAND, '/usr/bin/python3')
   assert.equal(scriptPathFor(DEFAULT_SETTINGS.botHome), '/Users/wdz/.orca/bots/github/scripts/feishu_bridge.py')
@@ -29,14 +29,15 @@ test('defaults mirror the launchd plist', () => {
   })
 })
 
-test('normalizeSettings keeps absent or mistyped manageBridge off', () => {
-  const safe = normalizeSettings({ botHome: '/tmp/bot' })
-  assert.equal(safe.manageBridge, false)
-  assert.equal(safe.botHome, '/tmp/bot')
-  assert.equal(safe.launchdLabel, DEFAULT_SETTINGS.launchdLabel)
-  assert.equal(normalizeSettings({ manageBridge: 'yes' }).manageBridge, false)
+test('normalizeSettings defaults manageBridge to true unless explicitly false', () => {
+  const defaults = normalizeSettings({ botHome: '/tmp/bot' })
+  assert.equal(defaults.manageBridge, true)
+  assert.equal(defaults.botHome, '/tmp/bot')
+  assert.equal(defaults.launchdLabel, DEFAULT_SETTINGS.launchdLabel)
+  assert.equal(normalizeSettings({ manageBridge: 'yes' }).manageBridge, true)
   assert.equal(normalizeSettings({ manageBridge: true }).manageBridge, true)
-  assert.equal(normalizeSettings(null).manageBridge, false)
+  assert.equal(normalizeSettings({ manageBridge: false }).manageBridge, false)
+  assert.equal(normalizeSettings(null).manageBridge, true)
   assert.equal(normalizeSettings(undefined).botHome, DEFAULT_SETTINGS.botHome)
 })
 

@@ -7,6 +7,25 @@ import * as main from './worker'
 
 const CAPS = ['settings:own', 'storage:own'] as const
 const COMMANDS = ['feishu-bridge.restart', 'feishu-bridge.show-status'] as const
+const SLEEP_SCRIPT = 'import time\ntime.sleep(60)\n'
+
+async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
+  const start = Date.now()
+  while (!(await condition())) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out')
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+}
+
+function isAlive(pid: number): boolean {
+  const kill = process.kill as unknown as (pid: number, signal?: number) => boolean
+  try {
+    kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
 async function makeBotHome(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-feishu-worker-'))
@@ -43,7 +62,7 @@ async function makeBotHome(): Promise<string> {
   return dir
 }
 
-test('reports disabled snapshot, files, status bar and commands without spawning', async () => {
+test('explicit manageBridge=false reports a disabled snapshot and refuses restart without spawning', async () => {
   const botHome = await makeBotHome()
   const host = mockHost({
     capabilities: [...CAPS],
@@ -116,8 +135,10 @@ test('reports disabled snapshot, files, status bar and commands without spawning
   }
 })
 
-test('missing manageBridge setting stays safe and default counters are zero', async () => {
+test('missing manageBridge setting defaults to managed and starts a harmless bridge script', async () => {
   const botHome = await makeBotHome()
+  await fs.mkdir(path.join(botHome, 'scripts'), { recursive: true })
+  await fs.writeFile(path.join(botHome, 'scripts', 'feishu_bridge.py'), SLEEP_SCRIPT, 'utf8')
   const host = mockHost({
     capabilities: [...CAPS],
     settings: {
@@ -126,10 +147,17 @@ test('missing manageBridge setting stays safe and default counters are zero', as
     }
   })
   const worker = await mountWorker(main, { host, commands: [...COMMANDS] })
+  let pid: number | null = null
   try {
+    await waitFor(async () => {
+      const snapshot: BridgeSnapshot = await worker.request('bridge.status')
+      return snapshot.runtime.state === 'running' && snapshot.runtime.pid !== null
+    })
     const snapshot: BridgeSnapshot = await worker.request('bridge.status')
-    assert.equal(snapshot.settings.manageBridge, false)
-    assert.equal(snapshot.runtime.state, 'disabled')
+    assert.equal(snapshot.settings.manageBridge, true)
+    assert.equal(snapshot.runtime.state, 'running')
+    assert.ok((snapshot.runtime.pid ?? 0) > 0)
+    pid = snapshot.runtime.pid
     assert.equal(snapshot.runtime.restarts, 0)
     assert.equal(snapshot.runtime.lastExit, null)
     assert.equal(snapshot.settings.debounceSeconds, 5)
@@ -138,6 +166,7 @@ test('missing manageBridge setting stays safe and default counters are zero', as
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
+    if (pid !== null) await waitFor(() => !isAlive(pid as number))
     await fs.rm(botHome, { recursive: true, force: true })
   }
 })

@@ -6,7 +6,7 @@
 - 原有链路不变：`lark-cli` 长连接 → 文本/post/image/merge_forward/quote/audio 处理 → 队列 JSON → `orca automations run`（5s 防抖）→ 自动化「飞书消息处理」分拣 → 主题会话回帖 / 更新 `topics.json` / `chat-context.md`；20s 补漏线程仍在 Python 桥里。
 - 插件负责：子进程启动/守护/退避重启/干净退出、预览日志尾部、补漏状态、主题概况、状态栏「飞书: 在线/离线」、面板和两个命令。
 
-> **默认安全**：`manageBridge` 默认 `false`。插件加载后只观察（读取日志/状态、探测 launchd），**不会**自动启动自己的桥，因此可以放心先安装、再按下面的步骤切换。
+> **默认接管 + 冲突保护**：`manageBridge` 默认 `true`，安装/加载插件即表示「由插件管理桥，除非已经有别的桥在跑」。worker 每 2 秒检查 launchd 服务与其它 `feishu_bridge.py` 进程：检测到冲突时**不会**启动自己的桥，面板/状态栏显示冲突（`blocked`）；launchd 停掉后约 2 秒内自动接管。因此**即使 launchd 正在运行，直接安装也是安全的**。若只想观察，可在设置里手动把 `manageBridge` 设为 `false`。
 
 ## 目录
 
@@ -28,9 +28,9 @@ src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需�
 
 ```
 Orca 插件 worker (Node, trusted-worker)
-  ├─ 设置 settings:own（manageBridge 默认 false）
+  ├─ 设置 settings:own（manageBridge 默认 true；显式 false 则只观察）
   ├─ 冲突检查（每 2s，只读）：launchctl print gui/<uid>/<launchdLabel> + pgrep -f <scriptPath>
-  ├─ manageBridge=true 且无冲突时 spawn：
+  ├─ manageBridge=true（默认）且无冲突时 spawn：
   │    /usr/bin/python3 -I <botHome>/scripts/feishu_bridge.py
   │    env 与 plist 完全一致（FEISHU_AUTOMATION_ID / FEISHU_DEBOUNCE_SECONDS /
   │    FEISHU_OWNER_CHAT_ID / FEISHU_SWEEP_SECONDS / HOME / ORCA_CLI_COMMAND / PATH）
@@ -46,11 +46,11 @@ Orca 插件 worker (Node, trusted-worker)
 
 ## 设置项
 
-在 Orca **Settings → Plugins → 飞书桥** 中修改（worker 通过 `settings:own` 读取；默认值等于当前 launchd plist 的值）：
+在 Orca **Settings → Plugins → 飞书桥** 中修改（worker 通过 `settings:own` 读取；`botHome` 等默认值等于当前 launchd plist 的值，`manageBridge` 默认 `true`）：
 
 | key | 默认值 | 说明 |
 |---|---|---|
-| `manageBridge` | `false` | 是否由插件启动并守护桥。**默认关闭**；切换前必须先停 launchd。 |
+| `manageBridge` | `true` | 是否由插件启动并守护桥。**默认开启**；检测到 launchd/其他桥进程时不启动并显示冲突，launchd 停掉后自动接管。设为 `false` 则只观察。 |
 | `botHome` | `/Users/wdz/.orca/bots/github` | 机器人目录（脚本、logs、feishu/）。 |
 | `launchdLabel` | `com.xiaozhi.feishu-bridge` | 用于冲突检测的 launchd 服务标签；插件只读 `launchctl print`，绝不 bootstrap/bootout。 |
 | `automationId` | `bfddeffe-45c8-4107-97ab-09f6b9ebf351` | `FEISHU_AUTOMATION_ID` |
@@ -65,15 +65,15 @@ Orca 插件 worker (Node, trusted-worker)
 
 ## 安全设计（避免两条桥抢同一个飞书长连接）
 
-1. **默认不接管**：`manageBridge` 默认 `false`，且代码里 `normalizeSettings` 只有明确 `true` 才视为开启（缺失或类型错误一律按 `false`）。加载/安装插件本身不会影响正在运行的 launchd 桥。
-2. **冲突即拒绝启动**：即使 `manageBridge=true`，每 2 秒和每次手动重启前都会：
+1. **默认接管，显式可退出**：`manageBridge` 默认 `true`；`normalizeSettings` 只在设置被显式写成布尔 `false` 时关闭（缺失/类型错误按默认 `true`）。安装插件即接管，检测到冲突则让出（见下条），因此 launchd 正在运行时安装也是安全的。设为 `false` 时退回纯观察模式（读取日志/状态、探测 launchd，不 spawn）。
+2. **冲突即拒绝启动**：`manageBridge=true`（默认）时，每 2 秒和每次手动重启前都会：
    - `launchctl print gui/<uid>/<launchdLabel>` 检查服务是否已加载（已加载或检查失败都视为冲突，宁可不动）；
    - `pgrep -f <botHome>/scripts/feishu_bridge.py` 检查是否有非本插件子进程的桥进程。
    任一命中 → 状态 `blocked`（面板/状态栏显示冲突，重启按钮禁用），不 spawn。
 3. **有冲突时让出**：若 launchd 在插件子进程运行期间被重新加载，或出现其他桥进程，插件在下一轮检测（≤2s）停止**自己的**子进程，让位于外部桥。
 4. **绝不操作 launchd**：插件不调用 `launchctl bootstrap/bootout/kickstart`，也不停/重启 launchd 服务；切换和回滚由人按下面步骤执行。
 5. **干净退出**：`deactivate` 时对子进程所在进程组发 SIGTERM（500ms 后 SIGKILL），Python 桥和它启动的 `lark-cli event consume` 一起退出，避免残留消费者。
-6. **不写 bot home**：插件只读 `logs/feishu-bridge.log`、`logs/feishu-bridge-sweep.json`、`feishu/topics.json`；仅当 `manageBridge=true` 时由子进程按原有逻辑写队列/日志，以及父进程把 Python 的 stdout/stderr 追加到原有的 `logs/feishu-bridge.{out,err}.log`（与 plist 的 `StandardOutPath`/`StandardErrorPath` 一致）。
+6. **不写 bot home**：插件只读 `logs/feishu-bridge.log`、`logs/feishu-bridge-sweep.json`、`feishu/topics.json`；仅当 `manageBridge` 开启（默认）且无冲突时由子进程按原有逻辑写队列/日志，以及父进程把 Python 的 stdout/stderr 追加到原有的 `logs/feishu-bridge.{out,err}.log`（与 plist 的 `StandardOutPath`/`StandardErrorPath` 一致）。
 
 ## 开发与验证（已在本机跑过）
 
@@ -90,11 +90,15 @@ orca plugin inspect . --json    # 看贡献项与所需权限（只读）
 npx --yes -p typescript tsc -p .
 ```
 
-2026-12-19 本机结果：`validate` ok；`test` 36 passed / 0 failed（含一个真实 spawn 测试：在临时 botHome 里启动假 `feishu_bridge.py`，校验 `/usr/bin/python3 -I`、7 个 plist 环境变量、并验证 `stop()` 会连同其子进程一起杀掉进程组）；`check` 5 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `loadError`）exit 0、无 warnings；`tsc -p .` 通过。`validate` / `test` / `check` / `inspect` 在本机都不需要审批（不需要 `--approve`）。
+2026-12-19 本机结果：`validate` ok；`test` 36 passed / 0 failed（含真实 spawn 测试：在临时 botHome 里启动假 `feishu_bridge.py`，校验 `/usr/bin/python3 -I`、7 个 plist 环境变量、`stop()` 连同子进程一起杀掉进程组，以及缺省 `manageBridge` 时 worker 默认为受管并真正启动桥）；`check` 5 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `loadError`）exit 0、无 warnings；`tsc -p .` 通过。`validate` / `test` / `check` / `inspect` 在本机都不需要审批（不需要 `--approve`）。
 
-## 安装 / 审批命令（**不要与 launchd 同时开启 manageBridge**）
+## 安装 / 审批命令（默认接管；launchd 在跑时安全显示冲突）
 
 插件是 `trusted-worker`，会跑代码并请求 `settings:own`、`storage:own`，所以安装/加载需要用户审批。**以下命令我没有替你执行**；首次执行会返回 `approval_required`（exit 3），`error.data` 里会给出确切的 `--approve <fingerprint>` 命令和本次授权列表（execution: trusted-worker；capabilities: settings:own、storage:own；contributions: 面板「飞书桥」、命令「飞书桥：重启桥」「飞书桥：查看状态」、状态栏项「飞书: 离线」）。指纹绑定 plugin、版本、文件内容与权限；**不要猜指纹**，改动代码或权限后需要新的指纹。
+
+> **已装过 0.1.0 的注意**：版本 0.2.0 把 `manageBridge` 默认值改为 `true`。从同目录重新安装/更新时，文件内容与版本变化会生成**新的审批指纹**（需要新的 `--approve`）。如果旧版在 Orca Settings 里曾显式保存过 `manageBridge=false`，新版本会继续沿用那个显式 `false`，需要在 Settings 里打开「接管飞书桥」或重置该项；若之前只是默认值（没手动改过），升级后即为 `true`。
+>
+> 安装/启用后如果 launchd 仍在运行：插件检测到冲突，**不会**启动自己的桥，面板/状态栏显示 `未启动` / `飞书: 冲突`（不会双开）。停掉 launchd（见下一节）后约 2 秒内自动接管。
 
 方式 A：从文件夹作为开发插件加载（试用推荐；改代码会自动重载）：
 
@@ -116,11 +120,11 @@ orca plugin list --json
 orca plugin enable local.feishu-bridge --json
 ```
 
-从 Git 仓库安装时 publisher 会是仓库 owner，pluginKey 为 `<owner>.feishu-bridge`，其余相同。安装/启用后先看面板：此时 `manageBridge=false`，应显示「在线 (launchd)」（如果 launchd 正在跑）或「离线」。
+从 Git 仓库安装时 publisher 会是仓库 owner，pluginKey 为 `<owner>.feishu-bridge`，其余相同。安装/启用后先看面板：`manageBridge` 默认 `true`——如果 launchd 正在运行，应显示「未启动 · launchd 服务仍在加载」（状态栏 `飞书: 冲突`），不会双开；如果 launchd 已停且没有其它 `feishu_bridge.py`，插件会立即启动桥（状态栏 `飞书: 在线`）。只有曾被显式设置成 `manageBridge=false` 时，才会显示「在线 (launchd)」/「离线」的纯观察状态。
 
 ## 切换步骤：launchd → 插件托管
 
-> 原则：**先停 launchd，确认没有残留 `feishu_bridge.py`，再打开 `manageBridge`。** 顺序反了也不会双开（插件会显示冲突并拒绝启动），但最干净的做法是先停后开。
+> 原则：**安装可以随时做**（默认 `manageBridge=true`，检测到 launchd 时不会启动自己的桥，只显示冲突）；**停掉 launchd 后约 2 秒内自动接管**，不需要再改设置（除非之前显式设过 `manageBridge=false`）。
 
 1. 记录切换前状态：
 
@@ -129,7 +133,7 @@ orca plugin enable local.feishu-bridge --json
    pgrep -fl feishu_bridge.py
    ```
 
-2. 按上一节安装并启用插件（默认 `manageBridge=false`，可安全在 launchd 运行时进行）。打开面板确认看到 `在线 (launchd)`。
+2. 按上一节安装并启用插件（0.2.0 起默认 `manageBridge=true`）。打开面板确认：若 launchd 仍在运行，应看到「未启动 · launchd 服务仍在加载」、状态栏 `飞书: 冲突`、「重启桥」禁用——不会启动第二条长连接。若看到「在线 (launchd)」/「离线」，说明 `manageBridge` 被显式设为 `false`，需在 **Settings → Plugins → 飞书桥** 打开「接管飞书桥（管理进程）」。
 
 3. 停掉 launchd 服务（由人执行；插件不会替你做）：
 
@@ -146,16 +150,16 @@ orca plugin enable local.feishu-bridge --json
 
    > 注意：plist 有 `KeepAlive=true`，`launchctl kill` 会被 launchd 重新拉起；要停就用 `bootout`。
 
-4. 在 Orca **Settings → Plugins → 飞书桥** 打开 **「接管飞书桥（管理进程）」**（`manageBridge=true`）。worker 会在 ≤2 秒内检测到 launchd 已卸载并启动：
+4. 等约 2 秒，worker 检测到 launchd 已卸载且没有其他 `feishu_bridge.py`，自动 spawn：
 
-   - 状态栏变为 `飞书: 在线`；
+   - 状态栏 `飞书: 冲突` → `飞书: 在线`；
    - 面板「运行状态」显示 `运行中 · pid <pid>`、「重启次数」、launchd 未加载；
    - 日志尾部出现 `bridge starting` / `consumer started pid=...`；
    - 补漏 `last_check` 持续刷新，主题统计正常。
 
 5. 验证链路：给机器人（小智的助理）发一条飞书消息，确认收到 OnIt 表情、队列出现 JSON、自动化「飞书消息处理」运行并回帖到飞书。
 
-6. 若第 3 步忘了停 launchd 就直接打开 `manageBridge`：面板显示「未启动 · launchd 服务仍在加载」，状态栏 `飞书: 冲突`，「重启桥」禁用；不会启动第二条长连接。按第 3 步 `bootout` 后插件会自动开始守护。
+6. 若第 3 步（`bootout`）还没做：面板保持「未启动 · launchd 服务仍在加载」、状态栏 `飞书: 冲突`；插件不会双开。做完 `bootout` 后自动接管，无需再点任何开关。
 
 ## 回滚：插件 → launchd
 
@@ -179,11 +183,12 @@ orca plugin enable local.feishu-bridge --json
 
 3. 发一条飞书消息验证回复链路。之后可以按需 `orca plugin dev unload <dir>` / `orca plugin uninstall local.feishu-bridge`。
 
-> 如果只想暂时停一下：`bootout` → 测试完 `bootstrap` 即可，插件保持 `manageBridge=false` 时只观察不干预。
+> 如果只想暂时停一下：注意插件默认 `manageBridge=true`，单独 `bootout` 会让插件自动接管；想纯观察请先把 `manageBridge` 设为 `false`（或先禁用插件），再 `bootout`，测试完 `bootstrap` 恢复 launchd。
 
 ## 已知限制
 
 - **只替换 launchd 层**：Python 桥、`topics.json`/`chat-context.md`、Orca 自动化「飞书消息处理」及其 prompt、主题路由 v1/v2 均未改动；面板只读展示，不能改队列/主题。
+- **默认接管**：`manageBridge` 默认 `true`；若升级前旧版本曾在 Settings 中显式保存过 `manageBridge=false`，升级后仍保持 `false`，需手动打开（见安装一节）。
 - **不自动管理 launchd**：不调用 `launchctl bootstrap/bootout`，切换/回滚需要人执行上面命令。
 - **异常崩溃残留**：正常禁用/退出会 SIGTERM→SIGKILL 整个进程组；但若 Orca 进程被 `SIGKILL` 或崩溃，detached 的 Python 子进程可能短暂/长期残留。此时再次启用插件会因 `pgrep` 检测到“其他桥进程”而拒绝启动（不会双开）；用 `pgrep -fl feishu_bridge.py` 找到后手动 `kill <pid>`，或直接按回滚步骤交回 launchd。
 - **状态栏「在线」的判定**：仅表示插件子进程存活，或检测到 launchd/外部桥进程；不等于 `lark-cli` 长连接此刻一定健康（长连接会约每小时超时重连，由补漏线程兜底）。看日志尾部可确认 `consumer started`/`consumer exited`。

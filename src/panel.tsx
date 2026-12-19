@@ -80,8 +80,8 @@ function describe(snap: BridgeSnapshot): StatusView {
           tone: 'warning',
           detail: `launchd 服务 ${snap.launchd.label} 仍在加载`,
           guidance:
-            `为避免两条长连接，插件不会启动自己的桥。先停掉 launchd：launchctl bootout gui/$(id -u)/${snap.launchd.label}，` +
-            '确认没有 feishu_bridge.py 进程后，插件会自动开始守护（切换步骤见 README.md）。'
+            `为避免两条长连接，插件不会启动自己的桥。默认 manageBridge=true：先停掉 launchd（launchctl bootout gui/$(id -u)/${snap.launchd.label}），` +
+            '确认没有 feishu_bridge.py 进程后，插件会在约 2 秒内自动开始守护（切换步骤见 README.md）。'
         }
       }
       return {
@@ -120,13 +120,13 @@ function describe(snap: BridgeSnapshot): StatusView {
   if (rt.state === 'error') {
     return { badge: '错误', tone: 'danger', detail: rt.lastError ?? '未知错误', guidance: null }
   }
-  // disabled (manageBridge=false): show whether something else is keeping the bridge online.
+  // disabled (manageBridge=false, explicit opt-out): show whether something else keeps the bridge online.
   if (snap.launchd.loaded) {
     return {
       badge: '在线 (launchd)',
       tone: 'success',
       detail: `当前由 launchd 托管 (${snap.launchd.label})，插件只观察不启动`,
-      guidance: '要切换到插件托管：先停 launchd，再在 Settings → Plugins → 飞书桥 打开 manageBridge。步骤见 README.md。'
+      guidance: '当前 manageBridge=false（手动关闭），插件只观察不启动。打开 manageBridge 后，停掉 launchd 时插件会自动接管；步骤见 README.md。'
     }
   }
   if (snap.externalPid !== null) {
@@ -311,7 +311,7 @@ export default function Panel() {
 
       {snap && snap.runtime.state === 'disabled' && !snap.launchd.loaded && snap.externalPid === null && snap.launchd.error === null ? (
         <Callout tone="neutral" title="桥未运行">
-          manageBridge 关闭且未检测到 launchd 服务。打开 manageBridge 后插件会启动并守护桥。
+          manageBridge 已关闭（手动关闭）且未检测到 launchd 服务。打开 manageBridge 后插件会启动并守护桥。
         </Callout>
       ) : null}
 
@@ -411,7 +411,7 @@ export default function Panel() {
       ) : null}
 
       <Text muted size="xs">
-        设置项在 Orca Settings → Plugins → 飞书桥 中修改（manageBridge 默认关闭）。切换 launchd 与插件托管的步骤见 README.md。
+        设置项在 Orca Settings → Plugins → 飞书桥 中修改（manageBridge 默认开启；检测到 launchd 或另一个桥进程时会显示冲突且不启动）。切换步骤见 README.md。
       </Text>
     </Stack>
   )

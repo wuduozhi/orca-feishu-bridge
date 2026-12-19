@@ -92,6 +92,7 @@ test('shows a blocking callout when launchd holds the bridge', async () => {
   const tree = dump(view)
   assert.ok(tree.includes('未启动'))
   assert.ok(tree.includes('launchctl bootout'))
+  assert.ok(tree.includes('自动'))
   assert.ok(tree.includes('"disabled":true'))
   assert.deepEqual(view.errors, [])
   await view.unmount()

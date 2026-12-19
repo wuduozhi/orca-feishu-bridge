@@ -106,7 +106,10 @@ function waitWithTimeout(promise: Promise<void>, ms: number): Promise<void> {
  * Supervises the existing Python bridge (`feishu_bridge.py`) as a child process.
  *
  * Safety rules baked in:
- * - `manageBridge: false` never spawns anything; it only observes launchd / logs.
+ * - `manageBridge: false` (an explicit opt-out) never spawns anything; it only observes
+ *   launchd / logs.
+ * - `manageBridge` defaults to true: installing the plugin manages the bridge unless an
+ *   explicit false turns it into an observer.
  * - Even when `manageBridge` is true, the supervisor refuses to spawn while the launchd
  *   service is loaded (or its state cannot be verified) or another bridge process exists,
  *   and it stops its own child if launchd gets loaded underneath it.

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py），替代 launchd 层：子进程守护、面板监控日志/补漏/主题、状态栏与命令。",
   "author": {
     "name": "wdz"
@@ -56,9 +56,9 @@
       {
         "key": "manageBridge",
         "title": "接管飞书桥（管理进程）",
-        "description": "开启后由插件启动并守护 feishu_bridge.py。默认关闭：只观察，不启动。切换前必须先停掉 launchd 服务，否则插件检测到冲突会拒绝启动（避免双长连接）。",
+        "description": "默认开启：安装插件即由插件启动并守护 feishu_bridge.py。检测到 launchd 服务（com.xiaozhi.feishu-bridge）或另一个 feishu_bridge.py 进程时不会启动，而是显示冲突并让出；停掉 launchd 后自动接管。设为 false 则只观察、不启动。",
         "type": "boolean",
-        "default": false
+        "default": true
       },
       {
         "key": "botHome",
