@@ -303,13 +303,13 @@ test('fetches chat history via lark-cli, keeps old data on failure and supports 
     assert.equal(snapshot.chat.error, null)
     assert.deepEqual(
       snapshot.chat.messages.map((m) => m.messageId),
-      ['om_1', 'om_2']
+      ['om_2', 'om_1']
     )
-    assert.equal(snapshot.chat.messages[0].sender, 'owner')
-    assert.equal(snapshot.chat.messages[1].sender, 'bot')
-    assert.equal(snapshot.chat.messages[1].kind, 'post')
-    assert.equal(snapshot.chat.messages[1].text, body)
-    assert.equal(snapshot.chat.messages[1].isReply, true)
+    assert.equal(snapshot.chat.messages[0].sender, 'bot')
+    assert.equal(snapshot.chat.messages[0].kind, 'post')
+    assert.equal(snapshot.chat.messages[0].text, body)
+    assert.equal(snapshot.chat.messages[0].isReply, true)
+    assert.equal(snapshot.chat.messages[1].sender, 'owner')
     const args = (await fs.readFile(argsFile, 'utf8')).trim().split('\n')
     assert.ok(args.includes('--chat-id'))
     assert.ok(args.includes('oc_worker_chat'))
@@ -351,7 +351,7 @@ test('fetches chat history via lark-cli, keeps old data on failure and supports 
     assert.equal(snapshot.chat.error, null)
     assert.deepEqual(
       snapshot.chat.messages.map((m) => m.messageId),
-      ['om_2', 'om_4']
+      ['om_4', 'om_2']
     )
 
     // A failing lark-cli keeps the previous messages and reports a safe error.
@@ -360,7 +360,7 @@ test('fetches chat history via lark-cli, keeps old data on failure and supports 
     assert.equal(failed.chat.error, 'lark-cli 返回不是合法 JSON')
     assert.deepEqual(
       failed.chat.messages.map((m) => m.messageId),
-      ['om_2', 'om_4']
+      ['om_4', 'om_2']
     )
     assert.ok(failed.chat.fetchedAt !== null)
     const logText = worker.logs.join('\n')

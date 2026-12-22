@@ -39,6 +39,8 @@ test('renders collapsible sections with one-line summaries and folds the log tai
   assert.ok(tree.includes('帮我看看今天飞书桥有没有漏消息'))
   assert.ok(tree.includes('机器人'))
   assert.ok(tree.includes('主人'))
+  // Newest chat message is shown first (top), oldest last — matching the log tail reversal.
+  assert.ok(tree.indexOf('好的，谢谢') < tree.indexOf('帮我看看今天飞书桥有没有漏消息'))
   // Long sections start folded; summaries stay in the Collapsible headers.
   assert.equal(collapsibleOpen(view, '运行状态'), true)
   assert.equal(collapsibleOpen(view, '桥日志尾部'), false)

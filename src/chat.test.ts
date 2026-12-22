@@ -118,21 +118,24 @@ test('normalizes sender types, kinds and readable text', () => {
   assert.equal(messages.length, 4)
   assert.deepEqual(
     messages.map((m) => m.messageId),
-    ['om_1', 'om_2', 'om_3', 'om_4']
+    ['om_4', 'om_3', 'om_2', 'om_1']
   )
   assert.equal(messages[0].sender, 'owner')
-  assert.equal(messages[0].kind, 'text')
-  assert.equal(messages[0].text, 'abc d')
+  assert.equal(messages[0].kind, 'other')
+  assert.equal(messages[0].text, 'readme.txt')
   assert.equal(messages[0].isReply, false)
-  assert.equal(messages[1].sender, 'bot')
-  assert.equal(messages[1].kind, 'post')
-  assert.equal(messages[1].text, '**回复** 详情')
-  assert.equal(messages[1].isReply, true)
-  assert.equal(messages[2].text, '[image]')
-  assert.equal(messages[3].text, 'readme.txt')
+  assert.equal(messages[1].text, '[image]')
+  assert.equal(messages[2].sender, 'bot')
+  assert.equal(messages[2].kind, 'post')
+  assert.equal(messages[2].text, '**回复** 详情')
+  assert.equal(messages[2].isReply, true)
+  assert.equal(messages[3].sender, 'owner')
+  assert.equal(messages[3].kind, 'text')
+  assert.equal(messages[3].text, 'abc d')
+  assert.equal(messages[3].isReply, false)
 })
 
-test('orders oldest first, keeps the newest N and truncates long text', () => {
+test('orders newest first, keeps the newest N and truncates long text', () => {
   const raw: Array<Record<string, unknown>> = []
   for (let i = 0; i < 40; i += 1) {
     raw.push({
@@ -146,10 +149,10 @@ test('orders oldest first, keeps the newest N and truncates long text', () => {
   }
   const messages = normalizeChatMessages(raw)
   assert.equal(messages.length, CHAT_MAX_MESSAGES)
-  // The 30 newest are om_0..om_29; oldest first means om_29 begins the list and om_0 ends it.
-  assert.equal(messages[0].messageId, 'om_29')
-  assert.equal(messages[messages.length - 1].messageId, 'om_0')
-  assert.ok(messages[0].time < messages[messages.length - 1].time)
+  // The 30 newest are om_0..om_29; newest first means om_0 begins the list and om_29 ends it.
+  assert.equal(messages[0].messageId, 'om_0')
+  assert.equal(messages[messages.length - 1].messageId, 'om_29')
+  assert.ok(messages[0].time > messages[messages.length - 1].time)
 
   const longText = '长'.repeat(CHAT_TEXT_MAX_CHARS + 100)
   const [truncated] = normalizeChatMessages([
@@ -363,14 +366,18 @@ test('normalizes image messages and mixed post messages keeping text', () => {
       sender: { sender_type: 'app' }
     }
   ])
-  assert.equal(messages[0].text, '这个图片展示不了也')
-  assert.equal(messages[0].images.length, 1)
-  assert.equal(messages[0].images[0].fileKey, 'img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g')
-  assert.equal(messages[0].images[0].src, null)
+  assert.deepEqual(
+    messages.map((m) => m.messageId),
+    ['om_json_image', 'om_image', 'om_post']
+  )
+  assert.equal(messages[2].text, '这个图片展示不了也')
+  assert.equal(messages[2].images.length, 1)
+  assert.equal(messages[2].images[0].fileKey, 'img_v3_0218h_d594e7de-21a1-40c2-a76c-36f7e901e09g')
+  assert.equal(messages[2].images[0].src, null)
   assert.equal(messages[1].text, '')
   assert.equal(messages[1].images[0].fileKey, 'img_v3_0218h_6fed585d-3050-4a6d-8359-3c1e40cfb19g')
-  assert.equal(messages[2].text, '')
-  assert.equal(messages[2].images[0].fileKey, 'img_v3_0218h_test_json_key_123')
+  assert.equal(messages[0].text, '')
+  assert.equal(messages[0].images[0].fileKey, 'img_v3_0218h_test_json_key_123')
 })
 
 function imageMessage(
@@ -492,21 +499,22 @@ test('resolveChatImages caches thumbnails, regenerates missing files, respects t
     assert.equal(loads, 4)
 
     // Only the newest CHAT_MAX_IMAGES images are considered, and all of them get a src.
+    // Messages are newest-first, so om_many_7 is at index 0 and om_many_0 is at the end.
     const many: BridgeChatMessage[] = []
-    for (let i = 0; i < 8; i += 1) many.push(imageMessage(`om_many_${i}`, [`key_${i}_123456`], `2026-12-19 21:${10 + i}`))
+    for (let i = 7; i >= 0; i -= 1) many.push(imageMessage(`om_many_${i}`, [`key_${i}_123456`], `2026-12-19 21:${10 + i}`))
     loads = 0
     maxActive = 0
     const limited = await resolveChatImages(okSettings, many, createChatImageCache(), { ...deps, now: () => 10_000 })
     assert.equal(loads, CHAT_MAX_IMAGES)
     assert.equal(maxActive, CHAT_IMAGE_CONCURRENCY)
-    // Oldest two (om_many_0/1) weren't considered; newest six got thumbnails.
-    assert.equal(limited[0].images[0].src, null)
-    assert.equal(limited[1].images[0].src, null)
-    for (const message of limited.slice(2)) {
+    // Oldest two (om_many_1/0) weren't considered; newest six got thumbnails.
+    for (const message of limited.slice(0, 6)) {
       const src = message.images[0].src ?? ''
       assert.ok(src.startsWith(`${CHAT_IMAGE_INSTALLED_REL_DIR}/`))
       assert.ok(isPluginDeclarativeImagePath(src))
     }
+    assert.equal(limited[6].images[0].src, null)
+    assert.equal(limited[7].images[0].src, null)
   } finally {
     await fs.rm(imagesDir, { recursive: true, force: true })
   }

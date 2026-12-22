@@ -32,33 +32,23 @@ export const FIXTURE_NOW = 1_797_687_000_000 // 2026-12-19 21:30:00 +08:00
 /** Plugin-relative thumbnail path used only by fixtures/check scenarios to exercise Image rendering. */
 export const FIXTURE_IMAGE_SRC = '.git/chat-images/0000000000000000000000000000000000000000.jpg'
 
+// Newest first, matching the chat snapshot order (latest message at index 0).
 const DEFAULT_CHAT_MESSAGES = [
   {
-    messageId: 'om_chat_001',
-    time: '2026-12-19 21:20',
+    messageId: 'om_chat_005',
+    time: '2026-12-19 21:26',
     sender: 'owner',
-    kind: 'text' as const,
-    text: '帮我看看今天飞书桥有没有漏消息',
+    kind: 'other' as const,
+    text: '',
     isReply: false,
-    images: []
-  },
-  {
-    messageId: 'om_chat_002',
-    time: '2026-12-19 21:20',
-    sender: 'bot',
-    kind: 'post' as const,
-    text: '补漏线程上次检查在 4 秒前，最近没有发现遗漏。',
-    isReply: true,
-    images: []
-  },
-  {
-    messageId: 'om_chat_003',
-    time: '2026-12-19 21:22',
-    sender: 'owner',
-    kind: 'text' as const,
-    text: '好的，谢谢',
-    isReply: false,
-    images: []
+    images: [
+      {
+        messageId: 'om_chat_005',
+        fileKey: 'img_v3_fixture_unavailable',
+        src: null,
+        note: '下载失败'
+      }
+    ]
   },
   {
     messageId: 'om_chat_004',
@@ -77,20 +67,31 @@ const DEFAULT_CHAT_MESSAGES = [
     ]
   },
   {
-    messageId: 'om_chat_005',
-    time: '2026-12-19 21:26',
+    messageId: 'om_chat_003',
+    time: '2026-12-19 21:22',
     sender: 'owner',
-    kind: 'other' as const,
-    text: '',
+    kind: 'text' as const,
+    text: '好的，谢谢',
     isReply: false,
-    images: [
-      {
-        messageId: 'om_chat_005',
-        fileKey: 'img_v3_fixture_unavailable',
-        src: null,
-        note: '下载失败'
-      }
-    ]
+    images: []
+  },
+  {
+    messageId: 'om_chat_002',
+    time: '2026-12-19 21:20',
+    sender: 'bot',
+    kind: 'post' as const,
+    text: '补漏线程上次检查在 4 秒前，最近没有发现遗漏。',
+    isReply: true,
+    images: []
+  },
+  {
+    messageId: 'om_chat_001',
+    time: '2026-12-19 21:20',
+    sender: 'owner',
+    kind: 'text' as const,
+    text: '帮我看看今天飞书桥有没有漏消息',
+    isReply: false,
+    images: []
   }
 ]
 

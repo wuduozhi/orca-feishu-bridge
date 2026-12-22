@@ -253,7 +253,7 @@ function placeholderImage(messageId: string, fileKey: string): BridgeChatImage {
 }
 
 /**
- * Normalize a lark-cli response into at most `limit` non-deleted messages, oldest first.
+ * Normalize a lark-cli response into at most `limit` non-deleted messages, newest first.
  * Control characters are stripped and text is truncated so the snapshot stays small.
  */
 export function normalizeChatMessages(raw: unknown, limit = CHAT_MAX_MESSAGES): BridgeChatMessage[] {
@@ -280,15 +280,12 @@ export function normalizeChatMessages(raw: unknown, limit = CHAT_MAX_MESSAGES): 
     parsed.push({ message, index })
   })
   // lark-cli is asked for newest-first; sort descending explicitly so a reordered response
-  // still yields the newest N, then reverse to chronological order for chat-like rendering.
+  // still yields the newest N, then keep that order so the panel shows newest on top.
   parsed.sort((a, b) => {
     if (a.message.time !== b.message.time) return a.message.time < b.message.time ? 1 : -1
     return a.index - b.index
   })
-  return parsed
-    .slice(0, max)
-    .reverse()
-    .map((entry) => entry.message)
+  return parsed.slice(0, max).map((entry) => entry.message)
 }
 
 export function parseChatMessagesResponse(stdout: string, limit = CHAT_MAX_MESSAGES): BridgeChatMessage[] {
@@ -650,9 +647,10 @@ function evictImageCache(cache: ChatImageCache): void {
 }
 
 /**
- * Fill image placeholders with cached/new thumbnails. The newest CHAT_MAX_IMAGES images are
- * considered; failures keep `src: null` (plus a short note) so the panel can show a `[图片：…]`
- * fallback. Files missing from disk (e.g. after a reinstall) are regenerated; old files are pruned.
+ * Fill image placeholders with cached/new thumbnails. `messages` must be newest-first (as returned
+ * by fetchChatView); the newest CHAT_MAX_IMAGES images are considered, failures keep `src: null`
+ * (plus a short note) so the panel can show a `[图片：…]` fallback. Files missing from disk (e.g.
+ * after a reinstall) are regenerated; old files are pruned.
  */
 export async function resolveChatImages(
   settings: BridgeSettings,
@@ -668,8 +666,8 @@ export async function resolveChatImages(
       loadChatImage(s, messageId, fileKey, location, deps))
 
   const newestFirst: Array<{ messageId: string; fileKey: string; key: string }> = []
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    for (const image of messages[i].images) {
+  for (const message of messages) {
+    for (const image of message.images) {
       newestFirst.push({
         messageId: image.messageId,
         fileKey: image.fileKey,

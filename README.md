@@ -141,7 +141,7 @@ Orca 插件 worker (Node, trusted-worker)
 - **桥日志尾部**（默认折叠）：`feishu-bridge.log` 尾部（最多约 8 KiB / 60 行，新的在前、最新的在最上方）；摘要如 `66.9 KiB · 更新于 22:33`。
 - **补漏线程状态**（默认折叠）：`feishu-bridge-sweep.json` 摘要；摘要如 `正常 · last_check 4 秒前`。
 - **主题**（默认折叠）：`topics.json` 概况（总数/活跃/归档/updated_at + 最近活跃主题）；摘要如 `共 3 个 · 活跃 2 · 归档 1`。
-- **飞书聊天记录**（默认展开）：主人与机器人的私聊最近消息（只读，含图片缩略图）；摘要如 `30 条 · 更新于 21:29`。
+- **飞书聊天记录**（默认展开）：主人与机器人的私聊最近消息（只读，含图片缩略图；最新的在最上方）；摘要如 `30 条 · 更新于 21:29`。
 - 顶部有「重启桥」「刷新」（刷新状态/文件快照），聊天区块内另有「刷新聊天」（手动触发聊天与图片刷新）。
 
 ## 飞书聊天记录与图片缩略图（只读）
@@ -149,7 +149,7 @@ Orca 插件 worker (Node, trusted-worker)
 - **只读且本地**：面板自身不做任何网络请求；worker 用现有 `lark-cli` 二进制（与 Python 桥同一个）执行
   `lark-cli im +chat-messages-list --as bot --chat-id <ownerChatId> --order desc --page-size 30 --no-reactions`，
   环境只传 `PATH`/`HOME`（来自设置解析），10 秒超时；不写 bot home、不发送/修改消息。
-- **快照归一化**：最多 30 条未删除消息（按时间从旧到新），每条 `{ messageId, time, sender, kind, text, isReply, images }`：
+- **快照归一化**：最多 30 条未删除消息（按时间从新到旧，最新的在最前），每条 `{ messageId, time, sender, kind, text, isReply, images }`：
   `sender` 为 `owner` / `bot` / 显示名；`kind` 为 `text` / `post` / `other`；控制字符被剥离、空白折叠、正文截断到 500 字符。
 - **图片**：
   - 识别 `![Image](img_...)`、`[Image: img_...]` 以及 image/post 消息里的 `img_...` key（过短的 `img_v3_…` 文本不会误触发）；图片标记从正文中移除，图片 + 文字的消息保留文字。
@@ -195,10 +195,11 @@ orca plugin inspect . --json    # 看贡献项与所需权限（只读）
 npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_modules）
 ```
 
-2026-12-19（0.5.1）本机结果：`validate` ok（version 0.5.1）；`test` 68 passed / 0 failed（含设置解析/自动检测与缓存、真实 spawn、聊天归一化/失败保留、图片 key 提取/下载/缩略图写入与 `src` 路径合法性/运行时目录选择/缺失文件重生成/原子写入与越界拒绝/保留策略/失败占位/下载超时 30s 与并发 2/失败重试间隔）；`check` 7 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `botHomeMissing` / `chatError` / `loadError`）exit 0、无 issues/warnings（场景中的 `Image` 显示占位图）；`tsc -p .` 通过。0.5.0 起未执行 `dev load`/`install` 或 `orca plugin shot`（需要隐藏/最小化 Orca 窗口），因此真实面板里 JPEG 的显示由宿主 `plugins:panelImage` 逻辑保证：`isPluginDeclarativeImagePath`、`readContainedPluginArtifactBytes`、JPEG 文件头检查均接受上述路径与 sips 输出。
+2026-12-22（0.5.2）本机结果：`validate` ok（version 0.5.2）；`test` 68 passed / 0 failed（含聊天归一化改为最新在前、最近 30 条选择、缩略图取最新 6 张与面板顺序断言等原有用例）；`check` 7 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `botHomeMissing` / `chatError` / `loadError`）exit 0、无 issues/warnings（场景中的 `Image` 显示占位图）；`tsc -p .` 通过。0.5.0 起未执行 `dev load`/`install` 或 `orca plugin shot`（需要隐藏/最小化 Orca 窗口），因此真实面板里 JPEG 的显示由宿主 `plugins:panelImage` 逻辑保证：`isPluginDeclarativeImagePath`、`readContainedPluginArtifactBytes`、JPEG 文件头检查均接受上述路径与 sips 输出。
 
 ## 从旧版本升级 / 重新安装注意
 
+- 0.5.2 调整聊天记录顺序：快照改为最新在前（取最近 30 条后保持从新到旧），面板顶部显示最新消息，与日志尾部一致；此前按时间从旧到新，打开面板时先看到较早消息。
 - 0.5.1 调整聊天图片下载：单张下载超时从 10 秒提高到 30 秒、并发从 3 降到 2，下载超时失败 15 秒后重试（其他失败仍 60 秒后重试），解决首次刷新多张大图/慢图大量超时、要等一分钟才补齐的问题。
 - 0.5.0 修复聊天图片只显示 alt 文字「图片」的问题：`Image`/`Markdown` 都不渲染 `data:` URI，改为把缩略图写成插件内 JPEG 文件（安装版 `.git/chat-images/`，开发目录 `.orca/chat-images/`）并用 `Image` 组件渲染；重新安装后旧根目录里的缩略图不会迁移，新 worker 会自动重新下载生成。
 - 0.4.0 把设置默认值改为通用空值并自动检测（0.2.0 起 `manageBridge` 默认为 `true`）。如果旧版本在 Orca Settings 里**显式保存过**某些个人值（如 `botHome`、`ownerChatId`、`launchdLabel`），新版本会继续沿用这些显式值；没有手动改过的项则走自动检测。
@@ -256,10 +257,10 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 
 ## 发布到 Orca 社区目录（尚未执行）
 
-本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.5.1）。正式发布还需人工执行：
+本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.5.2）。正式发布还需人工执行：
 
 1. 在 GitHub 创建**公开**仓库并推送本仓库（不要把 `<botHome>`、`bridge-config.json`、`.orca/`、日志或个人配置提交进去；`.gitignore` 已忽略 `.orca/` 与 `__pycache__/`）。
-2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.5.1`（或 `v<version>`，与 `orca-plugin.json` 一致）。
+2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.5.2`（或 `v<version>`，与 `orca-plugin.json` 一致）。
 3. 在仓库内运行 `orca plugin release-entry . --json`，验证并生成用于 `orca-catalog.json` 的 `releases` 条目（只读本地 Git，取的是已提交的 HEAD）。
 4. 向 Orca 社区 catalog 提交该 release 条目并等待审核；发布后用户可通过 `orca plugin install <publisher>.feishu-bridge` 安装（pluginKey 由 publisher 决定，本地文件夹安装仍是 `local.feishu-bridge`）。
 5. 发布说明里建议提醒：首次使用需准备 `lark-cli` 登录、Python 3、可选 `sips`、按 `templates/` 初始化 bot home 与自动化。

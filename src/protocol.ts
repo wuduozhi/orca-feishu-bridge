@@ -140,7 +140,7 @@ export interface BridgeChatView {
   chatId: string
   /** Epoch ms of the last successful fetch, or null before the first success. */
   fetchedAt: number | null
-  /** Oldest first; at most 30 non-deleted messages of the owner DM with the bot. */
+  /** Newest first; at most 30 non-deleted messages of the owner DM with the bot. */
   messages: BridgeChatMessage[]
   /** Last fetch error (safe text, never message bodies); messages keep the last good data. */
   error: string | null
