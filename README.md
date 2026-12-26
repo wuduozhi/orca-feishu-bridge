@@ -14,6 +14,8 @@
 orca-plugin.json          # manifest（trusted-worker，panel + commands + statusBar + settings）
 LICENSE                   # MIT
 bridge/feishu_bridge.py   # 通用 Python 桥（无个人常量；环境变量 + feishu/bridge-config.json 回退）
+bridge/feishu_store.py    # 共享状态 CLI（topics list/touch/upsert、context append；文件锁 + 锁内合并 + 原子写；仅标准库）
+bridge/test_feishu_store.py # feishu_store.py 单元测试（仅标准库 unittest）
 templates/
   topics.json             # topics.json 最小示例
   chat-context.md         # chat-context.md 空示例
@@ -49,6 +51,7 @@ src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需�
    ```sh
    mkdir -p ~/.orca/bots/my-bot/{scripts,logs,feishu}
    cp bridge/feishu_bridge.py ~/.orca/bots/my-bot/scripts/feishu_bridge.py
+   cp bridge/feishu_store.py ~/.orca/bots/my-bot/scripts/feishu_store.py
    cp templates/topics.json ~/.orca/bots/my-bot/feishu/topics.json
    cp templates/chat-context.md ~/.orca/bots/my-bot/feishu/chat-context.md
    ```
@@ -167,6 +170,49 @@ Orca 插件 worker (Node, trusted-worker)
 - **失败容忍**：超时/退出码/JSON 无效/`ok=false` 等只在面板显示一行安全错误（如 `刷新聊天失败：lark-cli 超时（10 秒）`），保留上一次成功的消息、图片与 `fetchedAt`；错误文本不含 stdout/stderr、消息正文或凭据。
 - **样式**：时间 + 发送者 + 正文的聊天气泡式行；主人右对齐（muted 主题色）、机器人左对齐（accent 主题色 + 边框），仅使用主题变量，无硬编码颜色。
 
+## 共享文件锁与 feishu_store.py（与微信桥共用 topics.json / chat-context.md）
+
+飞书桥和自研微信桥共用 `<botHome>/feishu/topics.json` 与 `<botHome>/feishu/chat-context.md`。微信桥所有写操作都走「文件锁 + 锁内重读合并 + 原子替换」；飞书侧的分拣器/主题会话也改为调用同一个锁协议的独立小工具 `bridge/feishu_store.py`（仅 Python 标准库，不 import、不调用微信桥的 CLI/插件）。两边只通过共享文件与同一把锁协作。
+
+**锁协议（与微信桥 `src/lock.ts` / `bin/wechat-bridge.mjs` 逐字兼容）**：
+
+- 锁文件为 `<目标文件>.lock`（即 `topics.json.lock`、`chat-context.md.lock`）；
+- 用 `O_CREAT|O_EXCL|O_WRONLY` 创建（权限 `0600`），内容为 `{"pid": <pid>, "at": <ms>}`（紧凑 JSON，无空格）；
+- 拿不到锁时每约 `8ms` 重试，默认 `3s` 超时（抛错退出，不写文件）；
+- 锁文件 mtime 超过 `30s` 视为残留锁，删除后重试；
+- 持锁期间：重新读取文件 → 在内存合并修改 → 同目录临时文件写入 → `os.replace` 原子替换 → `chmod 0600`；释放时 `unlink` 锁文件；
+- 读取永不拿锁、不写文件；所有未知字段（如 `channels`、`wechat_user_ids`、`feishu_chat_ids` 及任意附加字段）都会保留。
+
+**工具用法**（与微信桥 CLI 子命令等价）：
+
+```sh
+python3 <BOT_HOME>/scripts/feishu_store.py topics list [--file <topics.json>]
+python3 <BOT_HOME>/scripts/feishu_store.py topics touch --slug <slug> [--channel feishu] [--user <id>] [--file <topics.json>]
+python3 <BOT_HOME>/scripts/feishu_store.py topics upsert --slug <slug> [--name <名称>] [--chat-id <chat_id>] \
+  [--feishu-chat-id <oc_...>]... [--feishu-chat-ids "oc_a,oc_b"] [--summary <摘要>] [--keywords "a,b,c"] \
+  [--archived true|false] [--channel feishu] [--user <id>] [--file <topics.json>]
+python3 <BOT_HOME>/scripts/feishu_store.py context append --topic <主题名> \
+  (--question <文本>|--question-file <文件>) (--answer <文本>|--answer-file <文件>) \
+  [--max-lines 20] [--file <chat-context.md>]
+```
+
+- `topics list` 输出与微信桥 CLI 相同的 JSON 摘要（`file/exists/error/updated_at/sticky_seconds/topics[]`）；`touch` 只更新 `last_active`（slug 不存在时退出码 1、不改文件）；`upsert` 新建或按 slug 合并（`slug/name/chat-id/summary/keywords/archived/channel`，另有飞书侧扩展 `--feishu-chat-id`/`--feishu-chat-ids` 用于维护 `feishu_chat_ids`），重复执行不产生重复主题；`context append` 生成与现有格式一致的一行 `- YYYY-MM-DD HH:MM [主题] 用户：… ／ 我：…`（问题 ≤50 字、回答 ≤80 字、主题 ≤24 字，超出加 `…`），保留文件头部的 HTML 注释，只保留最后 20 行（`--max-lines` 可调）。
+- 路径覆盖优先级：`--file` → `--bot-home` → 环境变量 `FEISHU_TOPICS_FILE` / `FEISHU_CHAT_CONTEXT_FILE` → 环境变量 `FEISHU_BOT_HOME`（其下 `feishu/`）→ 默认 `~/.orca/bots/github/feishu/...`。
+- `templates/feishu-sorter-prompt.md` 已改为在新建主题、关闭会话重开、更新 `last_active`、追加 `chat-context.md`、归档主题时调用 `python3 <BOT_HOME>/scripts/feishu_store.py ...`，不再让分拣器/主题会话直接编辑或 `tail`/`mv` 这两个文件。
+
+**部署（仓库之外）**：
+
+1. `cp bridge/feishu_store.py <BOT_HOME>/scripts/feishu_store.py`（与 `feishu_bridge.py` 同目录）。
+2. 把线上自动化「飞书消息处理」的 prompt 更新为 `templates/feishu-sorter-prompt.md` 替换 `<BOT_HOME>`/`<BOT_NAME>` 后的文本（例如 `orca automations edit <automation-id> --prompt "$(cat /tmp/prompt.txt)" --json`）。改前先把原 prompt 备份到 `/tmp/`：
+   `orca automations show <automation-id> --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["automation"]["prompt"], end="")' > /tmp/feishu-sorter-prompt-backup.txt`。
+3. 已存在的主题会话会在下一次 handoff 时收到新的「用 feishu_store.py」指令；无需迁移数据，文件格式不变。
+
+**回滚**：
+
+1. 把备份的 prompt 写回自动化：`orca automations edit <automation-id> --prompt "$(cat /tmp/feishu-sorter-prompt-backup.txt)" --json`。
+2. 可保留或删除 `<BOT_HOME>/scripts/feishu_store.py`；它只按原格式读写 `topics.json` / `chat-context.md`，不引入额外状态文件，回滚无需数据迁移。
+3. 回滚后飞书侧恢复直接编辑文件，会重新失去与微信桥的写互斥；共享文件若曾被微信桥并发写过，建议先检查 JSON 完整性（`python3 -m json.tool <BOT_HOME>/feishu/topics.json`）。
+
 ## 安全设计（避免两条桥抢同一个飞书长连接）
 
 1. **默认接管，显式可退出**：`manageBridge` 默认 `true`；`normalizeSettings` 只在设置被显式写成布尔 `false` 时关闭。设为 `false` 时退回纯观察模式（读取日志/状态、探测 launchd，不 spawn）。
@@ -186,7 +232,8 @@ Orca 插件 worker (Node, trusted-worker)
 ```sh
 cd /path/to/orca-feishu-bridge
 
-python3 -I -m py_compile bridge/feishu_bridge.py
+python3 -I -m py_compile bridge/feishu_bridge.py bridge/feishu_store.py
+python3 -I bridge/test_feishu_store.py   # feishu_store 单测（锁/超时/残留锁/原子写/20 行/字段保留）
 orca plugin types . --json      # 生成 .orca/types（已 gitignore）
 orca plugin validate . --json   # 应 ok: true，valid: true
 orca plugin test . --json       # node:test 套件（68 个用例）
@@ -197,8 +244,11 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 
 2026-12-22（0.5.2）本机结果：`validate` ok（version 0.5.2）；`test` 68 passed / 0 failed（含聊天归一化改为最新在前、最近 30 条选择、缩略图取最新 6 张与面板顺序断言等原有用例）；`check` 7 个场景（`running` / `launchdBlocked` / `disabledOffline` / `backoff` / `botHomeMissing` / `chatError` / `loadError`）exit 0、无 issues/warnings（场景中的 `Image` 显示占位图）；`tsc -p .` 通过。0.5.0 起未执行 `dev load`/`install` 或 `orca plugin shot`（需要隐藏/最小化 Orca 窗口），因此真实面板里 JPEG 的显示由宿主 `plugins:panelImage` 逻辑保证：`isPluginDeclarativeImagePath`、`readContainedPluginArtifactBytes`、JPEG 文件头检查均接受上述路径与 sips 输出。
 
+2026-12-26（0.5.3）本机结果：`orca plugin validate . --json` ok（version 0.5.3）；`orca plugin test . --json` 68 passed / 0 failed；`python3 -I bridge/test_feishu_store.py` 26 passed / 0 failed（锁互斥/超时/残留锁/原子写/字段保留/只保留 20 行/路径覆盖/并发写不丢更新）；与微信桥 CLI 实测（临时文件）：互相尊重对方锁（飞书侧 3s 超时、微信侧 5s 超时）、双方都能接管 >30s 残留锁、16 个混合并发 upsert 0 丢更新、10 个混合并发 context append 全部保留且头部注释/无锁残留、`context append` 输出行逐字一致。
+
 ## 从旧版本升级 / 重新安装注意
 
+- 0.5.3：飞书侧写 `topics.json` / `chat-context.md` 改为调用 `scripts/feishu_store.py`（与微信桥同款文件锁 + 锁内重读合并 + 原子替换）。升级时需把 `bridge/feishu_store.py` 复制到 `<botHome>/scripts/feishu_store.py`，并用 `templates/feishu-sorter-prompt.md` 更新线上自动化「飞书消息处理」的 prompt；未更新 prompt 前旧指令仍可用，但飞书侧会退回无锁直接写。回滚与备份见上文「共享文件锁与 feishu_store.py」。
 - 0.5.2 调整聊天记录顺序：快照改为最新在前（取最近 30 条后保持从新到旧），面板顶部显示最新消息，与日志尾部一致；此前按时间从旧到新，打开面板时先看到较早消息。
 - 0.5.1 调整聊天图片下载：单张下载超时从 10 秒提高到 30 秒、并发从 3 降到 2，下载超时失败 15 秒后重试（其他失败仍 60 秒后重试），解决首次刷新多张大图/慢图大量超时、要等一分钟才补齐的问题。
 - 0.5.0 修复聊天图片只显示 alt 文字「图片」的问题：`Image`/`Markdown` 都不渲染 `data:` URI，改为把缩略图写成插件内 JPEG 文件（安装版 `.git/chat-images/`，开发目录 `.orca/chat-images/`）并用 `Image` 组件渲染；重新安装后旧根目录里的缩略图不会迁移，新 worker 会自动重新下载生成。
@@ -246,7 +296,7 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 
 ## 已知限制
 
-- **只替换常驻层**：`topics.json`/`chat-context.md`、Orca 自动化及其 prompt、主题路由均不由插件改写；面板只读展示。`bridge/feishu_bridge.py` 是当前 live 脚本的通用化副本（移除了个人常量），后续 live 脚本若改进需同步回仓库。
+- **只替换常驻层**：`topics.json`/`chat-context.md`、Orca 自动化及其 prompt、主题路由均不由插件改写；面板只读展示。共享文件的写入由分拣器/主题会话通过 `<botHome>/scripts/feishu_store.py` 完成（与微信桥同一套文件锁）。`bridge/feishu_bridge.py` 是当前 live 脚本的通用化副本（移除了个人常量），后续 live 脚本若改进需同步回仓库。
 - **自动检测的边界**：`botHome` 需要 `<HOME>/.orca/bots` 下唯一一个 `scripts/feishu_bridge.py`；多个 bot home 时会进入「未配置」并列出候选名，请在 Settings 填 `botHome`。`automationId` 依赖 `orca automations list --json` 中名为「飞书消息处理」的自动化。`ownerOpenId` 的 lark-cli 检测需要 `ownerChatId` 且最近 10 条消息里有 `sender_type=user` 的消息；检测结果缓存在插件 storage（按 `ownerChatId` 绑定）。
 - **launchd 检测可选**：`launchdLabel` 为空时跳过 `launchctl print`；非 darwin 平台也视为无 launchd。`pgrep -f <scriptPath>` 按命令行子串匹配，可能误报（偏安全）。
 - **审批**：`orca plugin install` / `dev load` 需要用户按 Orca 给出的指纹批准；代码、版本或权限变化会产生新指纹。仓库不含 `node_modules`，也不需要 `@types/node`。
@@ -257,10 +307,10 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 
 ## 发布到 Orca 社区目录（尚未执行）
 
-本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.5.2）。正式发布还需人工执行：
+本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.5.3）。正式发布还需人工执行：
 
 1. 在 GitHub 创建**公开**仓库并推送本仓库（不要把 `<botHome>`、`bridge-config.json`、`.orca/`、日志或个人配置提交进去；`.gitignore` 已忽略 `.orca/` 与 `__pycache__/`）。
-2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.5.2`（或 `v<version>`，与 `orca-plugin.json` 一致）。
+2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.5.3`（或 `v<version>`，与 `orca-plugin.json` 一致）。
 3. 在仓库内运行 `orca plugin release-entry . --json`，验证并生成用于 `orca-catalog.json` 的 `releases` 条目（只读本地 Git，取的是已提交的 HEAD）。
 4. 向 Orca 社区 catalog 提交该 release 条目并等待审核；发布后用户可通过 `orca plugin install <publisher>.feishu-bridge` 安装（pluginKey 由 publisher 决定，本地文件夹安装仍是 `local.feishu-bridge`）。
 5. 发布说明里建议提醒：首次使用需准备 `lark-cli` 登录、Python 3、可选 `sips`、按 `templates/` 初始化 bot home 与自动化。
