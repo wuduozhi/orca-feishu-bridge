@@ -12,12 +12,11 @@
 兼容旧版纯文本答案：解析失败时按 confidence=low、uncertain=true 返回。
 日志：<botHome>/qa/log.jsonl（每条问答一行，不含敏感内容）。
 
-配置（均可选，无需修改会话配置）：
-  - <botHome>/qa/config.json：chat_id / terminal_handle（会话指针），可选 bot / chat_title /
-    terminal_title / docs_root / kb_search_command
-  - <botHome>/feishu/bridge-config.json 的 qa 段：docsRoot / kbSearchCommand
-  - 环境变量：FEISHU_QA_BOT / FEISHU_QA_DOCS_ROOT / FEISHU_QA_KB_SEARCH_COMMAND /
-    ORCA_CLI_COMMAND / FEISHU_BOT_HOME
+配置：
+  - <botHome>/qa/config.json：仅保留必要状态 chat_id / terminal_handle（由本脚本自动创建/维护）
+  - <botHome>/feishu/bridge-config.json 的 qa 段：可选 docsRoot / kbSearchCommand
+  - 环境变量：FEISHU_BOT_HOME / FEISHU_QA_BOT / FEISHU_QA_DOCS_ROOT /
+    FEISHU_QA_KB_SEARCH_COMMAND / ORCA_CLI_COMMAND
 """
 import argparse
 import datetime
@@ -52,7 +51,7 @@ INSTRUCTION = """你是「系统问答」值班助手，运行在 Orca 里。下
   "sensitive": false
 }}
 规则：
-- relevant：是否属于公司内部系统（功能/数据/设计/使用）问题；闲聊、日程、约饭、排期等填 false。
+- relevant：是否与公司内部系统（平台/工具/功能/数据/架构/设计/使用）有关。只要是询问或提到内部系统、平台、工具、数据、架构、功能，哪怕只是像「teleops系统架构」这样的短名词短语，也填 true；只有明确是闲聊、日程、约饭、排期等与系统无关的话题才填 false。
 - confidence：依据充分且明确为 high；只有间接依据或需推断为 medium；查不到为 low。
 - evidence：列出你实际依据的文档/代码路径或链接；没有就填 []。
 - uncertain：查不到或结论不确定时填 true，并在 answer 里明确写「不确定，需要确认」。
@@ -72,26 +71,36 @@ def load_json(path):
         return {}
 
 
+STATE_KEYS = ("chat_id", "terminal_handle")
+
+
 def load_config():
-    return load_json(CONFIG_PATH)
+    """Read only the session pointers (chat_id / terminal_handle); everything else is derived."""
+    raw = load_json(CONFIG_PATH)
+    state = {}
+    for key in STATE_KEYS:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            state[key] = value.strip()
+    return state
 
 
 def save_config(cfg):
+    """Persist only chat_id / terminal_handle; the file is created/maintained automatically."""
     os.makedirs(QA_DIR, exist_ok=True)
+    state = {key: cfg[key] for key in STATE_KEYS if isinstance(cfg.get(key), str) and cfg[key].strip()}
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
 
 
-def qa_option(cfg, key, env_names, default=""):
+def qa_option(key, env_names, default=""):
+    """Resolve optional prompt tuning from env or <botHome>/feishu/bridge-config.json qa section."""
     for name in env_names:
         value = os.environ.get(name)
         if isinstance(value, str) and value.strip():
             return value.strip()
-    value = cfg.get(key)
-    if isinstance(value, str) and value.strip():
-        return value.strip()
     bridge_qa = (load_json(BRIDGE_CONFIG_PATH) or {}).get("qa")
     if isinstance(bridge_qa, dict):
         camel = {
@@ -104,8 +113,8 @@ def qa_option(cfg, key, env_names, default=""):
     return default
 
 
-def resolve_bot_name(cfg):
-    value = qa_option(cfg, "bot", ["FEISHU_QA_BOT"], "")
+def resolve_bot_name():
+    value = qa_option("bot", ["FEISHU_QA_BOT"], "")
     if value:
         return value
     bot = load_json(os.path.join(HOME, "bot.json"))
@@ -122,18 +131,14 @@ def resolve_orca_binary():
     return bundled if os.path.exists(bundled) else "orca"
 
 
-def build_instruction(question, asker, source, cfg):
-    kb_command = qa_option(cfg, "kb_search_command", ["FEISHU_QA_KB_SEARCH_COMMAND"], "")
-    if not kb_command:
-        default_kb = os.path.join(HOME, "scripts", "kb_search.py")
-        if os.path.exists(default_kb):
-            kb_command = f"python3 {default_kb}"
+def build_instruction(question, asker, source):
+    kb_command = qa_option("kb_search_command", ["FEISHU_QA_KB_SEARCH_COMMAND"], "")
     kb_step = (
         f'先跑知识库检索：{kb_command} "<关键词>"；'
         if kb_command
-        else "若本机有知识库检索脚本则先检索（没有可跳过）；"
+        else "若本机有知识库检索工具可先检索；没有则直接查文档目录；"
     )
-    docs_root = qa_option(cfg, "docs_root", ["FEISHU_QA_DOCS_ROOT"], "")
+    docs_root = qa_option("docs_root", ["FEISHU_QA_DOCS_ROOT"], "")
     if docs_root:
         docs_step = (
             f"优先查 {docs_root} 下的 requirements/、modules/、decisions/、history/、GLOSSARY.md"
@@ -312,16 +317,16 @@ def main():
     started = time.time()
     cfg = load_config()
     question = a.question.strip()
-    bot_name = resolve_bot_name(cfg)
-    chat_title = qa_option(cfg, "chat_title", ["FEISHU_QA_CHAT_TITLE"], DEFAULT_CHAT_TITLE)
-    terminal_title = qa_option(cfg, "terminal_title", ["FEISHU_QA_TERMINAL_TITLE"], DEFAULT_TERMINAL_TITLE)
+    bot_name = resolve_bot_name()
+    chat_title = qa_option("chat_title", ["FEISHU_QA_CHAT_TITLE"], DEFAULT_CHAT_TITLE)
+    terminal_title = qa_option("terminal_title", ["FEISHU_QA_TERMINAL_TITLE"], DEFAULT_TERMINAL_TITLE)
     if not bot_name:
         print("orca-qa 失败: 未找到 Orca bot 名称（请在 <botHome>/bot.json 或 qa/config.json 的 bot 字段配置）", file=sys.stderr)
         sys.exit(2)
     try:
         term = find_or_create_terminal(cfg, terminal_title)
         chat_id = find_or_create_chat(cfg, bot_name, chat_title)
-        body = build_instruction(question, a.asker, a.source, cfg)
+        body = build_instruction(question, a.asker, a.source)
         args = [
             "orchestration", "send", "--from", term, "--to", f"bot:{bot_name}",
             "--type", "question", "--subject", chat_title, "--body", body, "--full", "--json",

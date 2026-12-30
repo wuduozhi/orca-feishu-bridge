@@ -531,7 +531,7 @@ export default function Panel() {
         { label: '游标 (watermark)', value: snap.personal.watch.watermark ?? '尚未初始化' },
         { label: '上次扫描', value: snap.personal.watch.lastScanMs !== null ? fmtTime(snap.personal.watch.lastScanMs) : '—' },
         { label: '扫描会话数', value: snap.personal.watch.scannedChats },
-        { label: '新消息 / 跳过', value: `${snap.personal.watch.newMessages} / ${snap.personal.watch.skipped}` },
+        { label: '新消息 / 跳过', value: `${snap.personal.watch.newMessages} / ${snap.personal.watch.skipped}${snap.personal.watch.wouldDrafts > 0 ? `（would_draft ${snap.personal.watch.wouldDrafts}）` : ''}` },
         { label: '新建草稿 / 自动发', value: `${snap.personal.watch.draftsCreated} / ${snap.personal.watch.autoSent}` },
         { label: '状态文件', value: snap.personal.watch.stateFile, code: true },
         {
@@ -549,6 +549,17 @@ export default function Panel() {
           label: '最近错误',
           value: snap.personal.watch.lastError ?? snap.personal.state.error ?? '无',
           tone: snap.personal.watch.lastError || snap.personal.state.error ? 'danger' : undefined
+        },
+        {
+          label: '最近跳过',
+          value: snap.personal.watch.lastSkip
+            ? `${snap.personal.watch.lastSkip.ts} · ${snap.personal.watch.lastSkip.reason}` +
+              (snap.personal.watch.lastSkip.wouldDraft ? ' · would_draft' : '') +
+              ` · ${snap.personal.watch.lastSkip.sender}（${snap.personal.watch.lastSkip.senderId}）` +
+              ` · ${snap.personal.watch.lastSkip.question.slice(0, 60)}` +
+              (snap.personal.watch.lastSkip.detail ? ` · ${snap.personal.watch.lastSkip.detail}` : '')
+            : '无',
+          tone: snap.personal.watch.lastSkip ? 'warning' : undefined
         }
       ]
     : []

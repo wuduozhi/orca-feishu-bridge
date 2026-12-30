@@ -174,6 +174,20 @@ export interface BridgeConsumerView {
   lastError: string | null
 }
 
+export interface BridgeSkipView {
+  ts: string
+  messageId: string
+  chatType: string
+  chatId: string
+  chatName: string
+  sender: string
+  senderId: string
+  question: string
+  reason: string
+  detail: string
+  wouldDraft: boolean
+}
+
 export interface BridgePersonalWatchView {
   enabled: boolean
   stateFile: string
@@ -185,9 +199,12 @@ export interface BridgePersonalWatchView {
   scannedChats: number
   newMessages: number
   skipped: number
+  wouldDrafts: number
   draftsCreated: number
   autoSent: number
   lastError: string | null
+  /** Most recent skipped watched message (why it was skipped, e.g. qa_not_relevant). */
+  lastSkip: BridgeSkipView | null
 }
 
 export interface BridgeDraftView {

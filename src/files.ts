@@ -443,6 +443,10 @@ export async function readPersonal(settings: BridgeSettings, now: number): Promi
     doc.personalWatch && typeof doc.personalWatch === 'object'
       ? (doc.personalWatch as Record<string, unknown>)
       : {}
+  const lastSkipRaw =
+    watchRaw.lastSkip && typeof watchRaw.lastSkip === 'object'
+      ? (watchRaw.lastSkip as Record<string, unknown>)
+      : null
   const watch: BridgePersonalWatchView = {
     enabled: asBoolean(watchRaw.enabled, settings.personalWatchEnabled),
     stateFile: asString(watchRaw.stateFile) || paths.cursor,
@@ -454,9 +458,25 @@ export async function readPersonal(settings: BridgeSettings, now: number): Promi
     scannedChats: asNumber(watchRaw.scannedChats) ?? 0,
     newMessages: asNumber(watchRaw.newMessages) ?? 0,
     skipped: asNumber(watchRaw.skipped) ?? 0,
+    wouldDrafts: asNumber(watchRaw.wouldDrafts) ?? 0,
     draftsCreated: asNumber(watchRaw.draftsCreated) ?? 0,
     autoSent: asNumber(watchRaw.autoSent) ?? 0,
-    lastError: asString(watchRaw.lastError) || null
+    lastError: asString(watchRaw.lastError) || null,
+    lastSkip: lastSkipRaw
+      ? {
+          ts: asString(lastSkipRaw.ts),
+          messageId: asString(lastSkipRaw.message_id),
+          chatType: asString(lastSkipRaw.chat_type),
+          chatId: asString(lastSkipRaw.chat_id),
+          chatName: asString(lastSkipRaw.chat_name),
+          sender: asString(lastSkipRaw.sender),
+          senderId: asString(lastSkipRaw.sender_id),
+          question: asString(lastSkipRaw.question),
+          reason: asString(lastSkipRaw.reason),
+          detail: asString(lastSkipRaw.detail),
+          wouldDraft: asBoolean(lastSkipRaw.would_draft)
+        }
+      : null
   }
 
   const consumersRaw =

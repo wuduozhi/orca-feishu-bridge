@@ -66,7 +66,7 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   watchP2P: true,
   watchGroups: true,
   maxChats: 20,
-  orcaQaCommand: '~/.local/bin/orca-qa',
+  orcaQaCommand: '',
   autoSendEnabled: false,
   autoSendDryRun: false,
   autoSendMinConfidence: 'high',
@@ -106,6 +106,17 @@ export const PERSONAL_SETTING_FIELDS: {
 
 export function scriptPathFor(botHome: string): string {
   return botHome ? path.join(botHome, 'scripts', 'feishu_bridge.py') : ''
+}
+
+/** Built-in QA script shipped inside the plugin folder (resolved from the plugin install root). */
+export function builtinQaScriptPath(pluginRoot: string): string {
+  return pluginRoot ? path.join(pluginRoot, 'bridge', 'orca_qa.py') : ''
+}
+
+/** Human-readable default command shown in snapshots/logs when no custom orcaQaCommand is set. */
+export function builtinQaCommand(pluginRoot: string): string {
+  const script = builtinQaScriptPath(pluginRoot)
+  return script ? `python3 ${script}` : ''
 }
 
 /** Same argv as the launchd plist: `/usr/bin/python3 -I <botHome>/scripts/feishu_bridge.py`. */
@@ -226,7 +237,7 @@ function envValue(value: string | number | boolean): string {
  * inherited from the Orca worker's own environment. New personal settings are forwarded only
  * when explicitly set in Settings, so bridge-config.json can provide local defaults.
  */
-export function buildChildEnv(settings: BridgeSettings): Record<string, string> {
+export function buildChildEnv(settings: BridgeSettings, pluginRoot = ''): Record<string, string> {
   const env: Record<string, string> = {
     FEISHU_AUTOMATION_ID: settings.automationId,
     FEISHU_DEBOUNCE_SECONDS: String(settings.debounceSeconds),
@@ -237,6 +248,8 @@ export function buildChildEnv(settings: BridgeSettings): Record<string, string> 
     ORCA_CLI_COMMAND: settings.orcaCliCommand,
     PATH: settings.pathEnv
   }
+  const qaScript = builtinQaScriptPath(pluginRoot)
+  if (qaScript) env.FEISHU_QA_SCRIPT = qaScript
   for (const entry of PERSONAL_SETTING_FIELDS) {
     if (!settings.explicitKeys.includes(entry.key)) continue
     env[entry.env] = envValue(settings[entry.field] as string | number | boolean)

@@ -1,5 +1,5 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
-import { CHAT_REFRESH_MS, createChatImageCache, emptyChatView, fetchChatView, resolveChatImages, type ChatImageCache } from './chat'
+import { CHAT_REFRESH_MS, createChatImageCache, emptyChatView, fetchChatView, pluginRootDir, resolveChatImages, type ChatImageCache } from './chat'
 import { readBotFiles, readFileSignature, readPersonal } from './files'
 import type {
   BridgeChatView,
@@ -10,6 +10,7 @@ import type {
 } from './protocol'
 import { resolutionFromSettings, resolveSettings, type ResolutionStorage } from './resolve'
 import {
+  builtinQaCommand,
   changedPersonalSettingKeys,
   normalizeSettings,
   scriptPathFor,
@@ -267,7 +268,7 @@ export async function buildSnapshot(
       watchP2P: settings.watchP2P,
       watchGroups: settings.watchGroups,
       maxChats: settings.maxChats,
-      orcaQaCommand: settings.orcaQaCommand,
+      orcaQaCommand: settings.orcaQaCommand || builtinQaCommand(pluginRootDir()),
       autoSendEnabled: settings.autoSendEnabled,
       autoSendDryRun: settings.autoSendDryRun,
       autoSendMinConfidence: settings.autoSendMinConfidence,
@@ -484,6 +485,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const supervisor = new BridgeSupervisor({
     settings,
     deps: createRealDeps(),
+    pluginRoot: pluginRootDir(),
     initialRestarts: stats.restarts,
     initialLastExit: stats.lastExit,
     log: (message) => orca.log(`[supervisor] ${message}`),

@@ -45,6 +45,8 @@ export interface SupervisorDeps {
 export interface SupervisorOptions {
   settings: BridgeSettings
   deps: SupervisorDeps
+  /** Installed plugin root; forwarded so the bridge can run the built-in bridge/orca_qa.py. */
+  pluginRoot?: string
   initialRestarts?: number
   initialLastExit?: BridgeExit | null
   onStatus?: (status: RuntimeStatus) => void
@@ -118,6 +120,7 @@ function waitWithTimeout(promise: Promise<void>, ms: number): Promise<void> {
 export class BridgeSupervisor {
   private settings: BridgeSettings
   private readonly deps: SupervisorDeps
+  private readonly pluginRoot: string
   private readonly now: () => number
   private readonly backoffMs: number[]
   private readonly stableMs: number
@@ -150,6 +153,7 @@ export class BridgeSupervisor {
   constructor(options: SupervisorOptions) {
     this.settings = options.settings
     this.deps = options.deps
+    this.pluginRoot = options.pluginRoot ?? ''
     this.now = options.deps.now ?? (() => Date.now())
     this.backoffMs = options.deps.backoffMs?.length ? options.deps.backoffMs : DEFAULT_BACKOFF_MS
     this.stableMs = options.deps.stableMs ?? DEFAULT_STABLE_MS
@@ -205,7 +209,8 @@ export class BridgeSupervisor {
       if (this.stopped) return
       const envChanged =
         previous.botHome !== next.botHome ||
-        JSON.stringify(buildChildEnv(previous)) !== JSON.stringify(buildChildEnv(next))
+        JSON.stringify(buildChildEnv(previous, this.pluginRoot)) !==
+          JSON.stringify(buildChildEnv(next, this.pluginRoot))
       if (envChanged && this.child) {
         // The bridge reads its settings from the child environment, so restart it to apply changes.
         await this.stopChild()
@@ -418,7 +423,7 @@ export class BridgeSupervisor {
       child = this.deps.spawnChild({
         command: PYTHON_COMMAND,
         args: childArgs(this.settings.botHome),
-        env: buildChildEnv(this.settings),
+        env: buildChildEnv(this.settings, this.pluginRoot),
         cwd: this.settings.botHome,
         detached: true,
         outLog: logPaths.outLog,

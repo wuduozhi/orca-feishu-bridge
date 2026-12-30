@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import tempfile
 import textwrap
 import time
@@ -114,6 +115,8 @@ class ConfigTests(BaseCase):
         self.assertFalse(cfg["auto_send"]["enabled"])
         self.assertFalse(cfg["auto_send"]["dry_run"])
         self.assertEqual(cfg["auto_send"]["min_confidence"], "high")
+        self.assertEqual(cfg["orca_qa_command"], "")
+        self.assertEqual(cfg["orca_qa_script"], "")
         self.assertEqual(cfg["auto_send"]["allowed_chats"], [])
         self.assertEqual(cfg["reaction_emojis"][0], "OK")
         self.assertTrue(cfg["draft_store"].endswith(os.path.join("qa", "drafts.json")))
@@ -136,6 +139,22 @@ class ConfigTests(BaseCase):
         self.assertEqual(cfg["auto_send"]["allowed_chats"], ["oc_a"])
         self.assertEqual(cfg["reaction_emojis"], ["OK", "DONE"])
         self.assertTrue(cfg["draft_store"].endswith("custom/drafts.json"))
+
+
+    def test_built_in_qa_script_env_is_used_and_no_external_default(self):
+        script = os.path.join(SCRIPT_DIR, "orca_qa.py")
+        cfg = self.make_config(env={"FEISHU_QA_SCRIPT": script})
+        self.assertEqual(cfg["orca_qa_script"], script)
+        self.assertEqual(cfg["orca_qa_command"], "")
+        argv, error = fp.resolve_qa_argv(cfg)
+        self.assertEqual(error, "")
+        self.assertEqual(argv[1], script)
+        self.assertIn("python", os.path.basename(argv[0]).lower())
+        # No built-in script and no explicit command -> clear error (never falls back to ~/.local/bin).
+        empty = self.make_config()
+        argv2, error2 = fp.resolve_qa_argv(empty)
+        self.assertEqual(argv2, [])
+        self.assertIn("FEISHU_QA_SCRIPT", error2)
 
 
 class CommandParsingTests(unittest.TestCase):
@@ -615,6 +634,159 @@ class WatchProcessingTests(BaseCase):
         self.assertEqual(outcome["reason"], "coarse_filter")
         self.assertEqual(store.snapshot()["drafts"], [])
 
+    def _group_msg(self, content="teleops系统架构"):
+        return {
+            "chat_type": "group", "chat_id": "oc_group", "chat_name": "系统群",
+            "sender": "吴多智/吴小智", "sender_id": "ou_96a40f816ad3807bfa10e17f260134d7",
+            "create_time": "2026-12-30 10:00", "message_id": "om_group_1",
+            "content": content,
+        }
+
+    def test_group_short_question_goes_to_qa_and_draft_flow(self):
+        payload = {
+            "ok": True, "answer": "teleops 系统架构包含 Teleops 服务端、采集端与工作流引擎等模块。",
+            "confidence": "medium", "confidence_reason": "可检索到系统总览文档",
+            "evidence": ["teleops_server/docs/teleops-system-overview.md"],
+            "uncertain": False, "sensitive": False, "relevant": True,
+        }
+        qa = self._qa_script(payload)
+        cfg = self.make_config(env={"FEISHU_ORCA_QA_COMMAND": qa})
+        store = fp.DraftStore(cfg["draft_store"])
+        state = fp.StateStore(cfg["state_file"])
+        audit = fp.AuditLog(cfg["audit_log"])
+        outcome = fp.process_new_message(cfg, store, state, audit, self._group_msg())
+        self.assertEqual(outcome["action"], "notified")
+        drafts = store.snapshot()["drafts"]
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0]["question"], "teleops系统架构")
+        self.assertEqual(drafts[0]["chat_type"], "group")
+        self.assertEqual(drafts[0]["sender_id"], "ou_96a40f816ad3807bfa10e17f260134d7")
+        self.assertEqual(drafts[0]["confidence"], "medium")
+        self.assertFalse(state.data.get("lastSkip"))
+
+    def test_group_qa_not_relevant_is_recorded_with_would_draft(self):
+        qa = self._qa_script({
+            "ok": True, "answer": "看起来不是系统问题", "confidence": "low",
+            "confidence_reason": "没有系统相关依据", "evidence": [],
+            "uncertain": True, "sensitive": False, "relevant": False,
+        })
+        cfg = self.make_config(env={"FEISHU_ORCA_QA_COMMAND": qa})
+        store = fp.DraftStore(cfg["draft_store"])
+        state = fp.StateStore(cfg["state_file"])
+        audit = fp.AuditLog(cfg["audit_log"])
+        logs = []
+        outcome = fp.process_new_message(cfg, store, state, audit, self._group_msg(), log=logs.append)
+        self.assertEqual(outcome["action"], "skipped")
+        self.assertEqual(outcome["reason"], "qa_not_relevant")
+        self.assertTrue(outcome["would_draft"])
+        self.assertEqual(store.snapshot()["drafts"], [])
+        watch = state.data["personalWatch"]
+        self.assertEqual(watch["skipped"], 1)
+        self.assertEqual(watch["wouldDrafts"], 1)
+        self.assertEqual(watch["lastSkip"]["reason"], "qa_not_relevant")
+        self.assertTrue(watch["lastSkip"]["would_draft"])
+        self.assertIn("confidence=low", watch["lastSkip"]["detail"])
+        self.assertIn("sender_id", watch["lastSkip"])
+        self.assertEqual(watch["lastSkip"]["sender_id"], "ou_96a40f816ad3807bfa10e17f260134d7")
+        self.assertTrue(any("would_draft=1" in line and "qa_not_relevant" in line for line in logs))
+        with open(cfg["audit_log"], encoding="utf-8") as f:
+            events = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual(events[-1]["event"], "skipped")
+        self.assertTrue(events[-1]["would_draft"])
+
+    def test_p2p_still_requires_keyword_and_question_marker(self):
+        qa = self._qa_script({"ok": True, "answer": "should not be called", "relevant": False})
+        cfg = self.make_config(env={"FEISHU_ORCA_QA_COMMAND": qa})
+        store = fp.DraftStore(cfg["draft_store"])
+        state = fp.StateStore(cfg["state_file"])
+        audit = fp.AuditLog(cfg["audit_log"])
+        msg = self._msg()
+        msg["content"] = "teleops系统架构"  # keyword but no question marker, p2p
+        outcome = fp.process_new_message(cfg, store, state, audit, msg)
+        self.assertEqual(outcome["action"], "skipped")
+        self.assertEqual(outcome["reason"], "coarse_filter")
+        self.assertEqual(state.data["personalWatch"]["lastSkip"]["reason"], "coarse_filter")
+        self.assertEqual(state.data["personalWatch"]["lastSkip"]["detail"], "p2p_no_keyword_or_question_marker")
+        self.assertEqual(store.snapshot()["drafts"], [])
+
+        # Group message without any system keyword is still coarse-filtered and recorded.
+        msg2 = self._group_msg("今天中午吃什么")
+        outcome2 = fp.process_new_message(cfg, store, state, audit, msg2)
+        self.assertEqual(outcome2["reason"], "coarse_filter")
+        self.assertEqual(state.data["personalWatch"]["lastSkip"]["detail"], "group_no_system_keyword")
+        self.assertEqual(store.snapshot()["drafts"], [])
+
+    def test_built_in_orca_qa_runs_without_external_orca_qa_on_path(self):
+        orca = os.path.join(self.bin_dir, "fake-orca")
+        structured = {
+            "relevant": True,
+            "answer": "抽检是按包批量复核。",
+            "confidence": "high",
+            "confidence_reason": "有文档依据",
+            "evidence": ["docs/overview.md"],
+            "uncertain": False,
+            "sensitive": False,
+        }
+        with open(orca, "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent("""#!/usr/bin/python3
+import json, sys
+args = sys.argv[1:]
+body = %r
+if args[:2] == ["terminal", "list"]:
+    print(json.dumps({"ok": True, "result": {"terminals": [
+        {"handle": "term_test", "title": "ORCA-QA Bridge", "connected": True}
+    ]}}))
+elif args[:2] == ["bot", "chats"]:
+    print(json.dumps({"ok": True, "result": {"chats": [
+        {"id": "chat_test", "title": "系统问答", "closed": False}
+    ]}}))
+elif args[:2] == ["orchestration", "send"]:
+    print(json.dumps({"ok": True, "result": {"message": {
+        "id": "msg_test", "to_handle": "orca_session_id:chat_test"
+    }}}))
+elif args[:2] == ["orchestration", "inbox"]:
+    print(json.dumps({"ok": True, "result": {"messages": [
+        {"type": "status", "payload": {"requestId": "msg_test"}, "body": json.dumps(body, ensure_ascii=False)}
+    ]}}))
+else:
+    print(json.dumps({"ok": True}))
+""" % structured))
+        os.chmod(orca, 0o755)
+        with open(os.path.join(self.home, "bot.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "测试bot"}, f)
+
+        old_path = os.environ.get("PATH", "")
+        old_orca = os.environ.get("ORCA_CLI_COMMAND")
+        old_home = os.environ.get("FEISHU_BOT_HOME")
+        try:
+            os.environ["PATH"] = self.bin_dir + ":/usr/bin:/bin:/usr/sbin:/sbin"
+            os.environ["ORCA_CLI_COMMAND"] = orca
+            os.environ.pop("FEISHU_BOT_HOME", None)
+            self.assertIsNone(shutil.which("orca-qa"))
+            script = os.path.join(SCRIPT_DIR, "orca_qa.py")
+            cfg = self.make_config(env={"FEISHU_QA_SCRIPT": script})
+            msg = self._msg()
+            result = fp.run_qa(cfg, msg)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["answer"], "抽检是按包批量复核。")
+            self.assertEqual(result["confidence"], "high")
+            self.assertEqual(result["evidence"], ["docs/overview.md"])
+            self.assertTrue(result["relevant"])
+            # qa/config.json only keeps the necessary session pointers and is auto-created.
+            with open(os.path.join(self.home, "qa", "config.json"), encoding="utf-8") as f:
+                state_cfg = json.load(f)
+            self.assertEqual(state_cfg, {"terminal_handle": "term_test", "chat_id": "chat_test"})
+        finally:
+            os.environ["PATH"] = old_path
+            if old_orca is None:
+                os.environ.pop("ORCA_CLI_COMMAND", None)
+            else:
+                os.environ["ORCA_CLI_COMMAND"] = old_orca
+            if old_home is None:
+                os.environ.pop("FEISHU_BOT_HOME", None)
+            else:
+                os.environ["FEISHU_BOT_HOME"] = old_home
+
     def _last_markdown(self, call):
         return call.get("markdown", "") if isinstance(call, dict) else ""
 
@@ -676,6 +848,58 @@ class ScanTests(BaseCase):
         self.assertEqual(ids, ["om_1", "om_4"])
         self.assertEqual(found[1]["content"], "抽检是什么？")
         self.assertEqual(found[1]["chat_type"], "group")
+
+
+    def test_other_tenant_same_name_account_mention_is_not_filtered_as_self(self):
+        chatlist = {
+            "ok": True,
+            "data": {
+                "chats": [
+                    {"chat_id": "oc_grp", "chat_mode": "group", "chat_status": "normal", "name": "系统群"},
+                ]
+            },
+        }
+        self.write_response("CHATLIST", chatlist)
+        messages = {
+            "ok": True,
+            "data": {
+                "messages": [
+                    {
+                        "message_id": "om_other_tenant",
+                        "create_time": "2026-12-30 10:01",
+                        "content": json.dumps({"text": "@_user_1 teleops系统架构"}, ensure_ascii=False),
+                        "msg_type": "text",
+                        "mentions": [{"id": "ou_owner", "key": "@_user_1"}],
+                        "sender": {
+                            "sender_type": "user",
+                            "id": "ou_96a40f816ad3807bfa10e17f260134d7",
+                            "name": "吴多智/吴小智",
+                        },
+                    },
+                    {
+                        "message_id": "om_owner_self",
+                        "create_time": "2026-12-30 10:01",
+                        "content": json.dumps({"text": "@_user_1 自己发的"}, ensure_ascii=False),
+                        "msg_type": "text",
+                        "mentions": [{"id": "ou_owner", "key": "@_user_1"}],
+                        "sender": {"sender_type": "user", "id": "ou_owner", "name": "吴多智"},
+                    },
+                ]
+            },
+        }
+        self.write_response("MESSAGES", messages)
+        cfg = self.make_config()
+        found, scanned = fp.scan_messages(cfg, "2026-12-30 10:00", set())
+        self.assertEqual(scanned, 1)
+        ids = [m["message_id"] for m in found]
+        self.assertEqual(ids, ["om_other_tenant"])
+        self.assertEqual(found[0]["sender_id"], "ou_96a40f816ad3807bfa10e17f260134d7")
+        self.assertEqual(found[0]["sender"], "吴多智/吴小智")
+        self.assertEqual(found[0]["content"], "teleops系统架构")
+        # Group short phrase with a system keyword passes the group candidate filter.
+        self.assertTrue(fp.is_group_system_candidate(found[0]["content"], cfg["personal_watch"]["system_keywords"]))
+        # Private chats still require both keyword and question marker.
+        self.assertFalse(fp.is_system_question_candidate(found[0]["content"], cfg["personal_watch"]["system_keywords"]))
 
 
 class OrcaQaParsingTests(unittest.TestCase):

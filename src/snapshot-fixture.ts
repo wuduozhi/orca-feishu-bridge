@@ -141,7 +141,7 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
       watchP2P: true,
       watchGroups: true,
       maxChats: 20,
-      orcaQaCommand: '~/.local/bin/orca-qa',
+      orcaQaCommand: 'python3 /Users/example/plugins/feishu-bridge/bridge/orca_qa.py',
       autoSendEnabled: true,
       autoSendDryRun: true,
       autoSendMinConfidence: 'high',
@@ -233,9 +233,11 @@ export function makePersonalFixture(
       scannedChats: 12,
       newMessages: 1,
       skipped: 2,
+      wouldDrafts: 0,
       draftsCreated: 1,
       autoSent: 0,
-      lastError: null
+      lastError: null,
+      lastSkip: null
     },
     consumers: [
       {

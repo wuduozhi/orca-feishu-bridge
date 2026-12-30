@@ -21,7 +21,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -304,7 +306,11 @@ def build_config(home, env, doc, owner_open_id="", owner_chat_id=""):
         _env(env, "FEISHU_QA_TIMEOUT") if _env(env, "FEISHU_QA_TIMEOUT") not in (None, "") else doc.get("orcaQaTimeout"),
         DEFAULT_QA_TIMEOUT, minimum=5, maximum=1800,
     )
-    orca_qa_command = _pick_str(env, "FEISHU_ORCA_QA_COMMAND", doc, "orcaQaCommand", "") or "~/.local/bin/orca-qa"
+    orca_qa_command = _pick_str(env, "FEISHU_ORCA_QA_COMMAND", doc, "orcaQaCommand", "")
+    orca_qa_script = _env(env, "FEISHU_QA_SCRIPT") or ""
+    if not orca_qa_script and isinstance(qa, dict) and isinstance(qa.get("script"), str):
+        orca_qa_script = qa.get("script").strip()
+    orca_qa_script = expand_home(orca_qa_script) if orca_qa_script else ""
 
     return {
         "home": home,
@@ -317,6 +323,7 @@ def build_config(home, env, doc, owner_open_id="", owner_chat_id=""):
         "audit_log": audit_log,
         "reaction_emojis": emojis,
         "orca_qa_command": orca_qa_command,
+        "orca_qa_script": orca_qa_script,
         "qa_timeout": qa_timeout,
         "qa": {
             "docs_root": _pick_str(env, "FEISHU_QA_DOCS_ROOT", qa, "docsRoot", ""),
@@ -469,6 +476,26 @@ class StateStore:
             except Exception:
                 current = 0
             watch[key] = current + amount
+
+        self.update(mutate)
+
+    def note_skip(self, record):
+        """Record why a watched message was skipped (lastSkip + recentSkips + counters)."""
+        def mutate(doc):
+            watch = doc.setdefault("personalWatch", {})
+            try:
+                watch["skipped"] = int(watch.get("skipped") or 0) + 1
+            except Exception:
+                watch["skipped"] = 1
+            if record.get("would_draft"):
+                try:
+                    watch["wouldDrafts"] = int(watch.get("wouldDrafts") or 0) + 1
+                except Exception:
+                    watch["wouldDrafts"] = 1
+            watch["lastSkip"] = record
+            recent = watch.get("recentSkips") if isinstance(watch.get("recentSkips"), list) else []
+            recent.append(record)
+            watch["recentSkips"] = recent[-20:]
 
         self.update(mutate)
 
@@ -951,15 +978,34 @@ def normalize_qa_result(payload, fallback_answer=""):
     }
 
 
+def _python_executable():
+    return shutil.which("python3") or sys.executable or "python3"
+
+
+def resolve_qa_argv(cfg):
+    """Return (argv_prefix, error). Custom orcaQaCommand wins; otherwise built-in script."""
+    command = str(cfg.get("orca_qa_command") or "").strip()
+    if command:
+        try:
+            argv = shlex.split(os.path.expanduser(command))
+        except Exception as exc:
+            return [], f"invalid orcaQaCommand: {exc}"
+        if not argv:
+            return [], "empty orcaQaCommand"
+        return [os.path.expanduser(argv[0])] + argv[1:], ""
+    script = str(cfg.get("orca_qa_script") or "").strip()
+    if not script:
+        return [], "未配置 orcaQaCommand，且未提供插件内置 bridge/orca_qa.py（FEISHU_QA_SCRIPT）"
+    script = expand_home(script)
+    if not os.path.isfile(script):
+        return [], f"内置 orca_qa.py 不存在：{script}"
+    return [_python_executable(), script], ""
+
+
 def run_qa(cfg, msg):
-    command = cfg["orca_qa_command"]
-    try:
-        argv = shlex.split(os.path.expanduser(command))
-    except Exception as exc:
-        return {"ok": False, "error": f"invalid orcaQaCommand: {exc}", "answer": ""}
-    if not argv:
-        return {"ok": False, "error": "empty orcaQaCommand", "answer": ""}
-    argv = [os.path.expanduser(argv[0])] + argv[1:]
+    argv, error = resolve_qa_argv(cfg)
+    if error:
+        return {"ok": False, "error": error, "answer": ""}
     source = msg.get("source") or ("群：" + msg.get("chat_name", "") if msg.get("chat_type") == "group" else "私聊")
     args = argv + [
         "--question", str(msg.get("content") or ""),
@@ -969,6 +1015,8 @@ def run_qa(cfg, msg):
         "--json",
     ]
     env = dict(os.environ)
+    if cfg.get("home"):
+        env["FEISHU_BOT_HOME"] = str(cfg["home"])
     for key in ("FEISHU_QA_DOCS_ROOT", "FEISHU_QA_KB_SEARCH_COMMAND"):
         value = (cfg.get("qa") or {}).get("docs_root" if key.endswith("DOCS_ROOT") else "kb_search_command")
         if value:
@@ -1044,6 +1092,43 @@ def is_system_question_candidate(text, keywords):
     if "?" in low or "？" in low:
         return True
     return any(marker in low for marker in QUESTION_MARKERS)
+
+
+def is_group_system_candidate(text, keywords):
+    """Group @owner messages pass to QA on any system keyword, even short phrases like 'teleops系统架构'."""
+    candidate = (text or "").strip()
+    if not candidate:
+        return False
+    low = candidate.lower()
+    return any(str(k).lower() in low for k in keywords if k)
+
+
+def _record_skip(state, audit, log, msg, reason, detail="", would_draft=False):
+    record = {
+        "ts": now_iso(),
+        "message_id": msg.get("message_id") or "",
+        "chat_type": msg.get("chat_type") or "",
+        "chat_id": msg.get("chat_id") or "",
+        "chat_name": msg.get("chat_name") or "",
+        "sender": msg.get("sender") or "",
+        "sender_id": msg.get("sender_id") or "",
+        "question": str(msg.get("content") or "")[:200],
+        "reason": reason,
+        "detail": str(detail or "")[:300],
+        "would_draft": bool(would_draft),
+    }
+    if state is not None:
+        state.note_skip(record)
+    if audit is not None:
+        audit.append({"event": "skipped", "auto_sent": False, **record})
+    if log is not None:
+        log(
+            f"personal watch skipped msg={record['message_id']} reason={reason} "
+            f"would_draft={int(bool(would_draft))} sender={record['sender']}({record['sender_id']}) "
+            f"chat={record['chat_type']}/{record['chat_id']} detail={record['detail'][:120]} "
+            f"q={record['question'][:80]}"
+        )
+    return record
 
 
 def _lark_json(args, timeout=40):
@@ -1267,17 +1352,29 @@ def notify_draft(cfg, store, draft, decision=None):
     return {"ok": True, "notify_message_id": notify_id}
 
 
-def process_new_message(cfg, store, state, audit, msg):
+def process_new_message(cfg, store, state, audit, msg, log=None):
     """Classify one new message, run QA if relevant, create draft and maybe auto-send."""
     pw = cfg["personal_watch"]
     text = msg.get("content") or ""
-    if not is_system_question_candidate(text, pw["system_keywords"]):
-        state.increment_watch("skipped")
-        return {"action": "skipped", "reason": "coarse_filter"}
+    is_group = (msg.get("chat_type") or "") == "group"
+    if is_group:
+        candidate = is_group_system_candidate(text, pw["system_keywords"])
+        filter_detail = "group_no_system_keyword"
+    else:
+        candidate = is_system_question_candidate(text, pw["system_keywords"])
+        filter_detail = "p2p_no_keyword_or_question_marker"
+    if not candidate:
+        _record_skip(state, audit, log, msg, "coarse_filter", filter_detail)
+        return {"action": "skipped", "reason": "coarse_filter", "detail": filter_detail}
     qa_result = run_qa(cfg, msg)
     if qa_result.get("ok") and not qa_result.get("relevant", True):
-        state.increment_watch("skipped")
-        return {"action": "skipped", "reason": "not_system"}
+        detail = (
+            f"confidence={qa_result.get('confidence')} "
+            f"reason={qa_result.get('confidence_reason')} "
+            f"answer={str(qa_result.get('answer') or '')[:160]}"
+        )
+        _record_skip(state, audit, log, msg, "qa_not_relevant", detail, would_draft=True)
+        return {"action": "skipped", "reason": "qa_not_relevant", "would_draft": True}
     draft_data = build_draft_from_qa(cfg, msg, qa_result)
     with store.locked() as doc:
         drafts = doc.setdefault("drafts", [])
@@ -1761,7 +1858,7 @@ def watch_once(cfg, store, state, audit, log=None):
         if message_id:
             seen.add(message_id)
         try:
-            outcome = process_new_message(cfg, store, state, audit, msg)
+            outcome = process_new_message(cfg, store, state, audit, msg, log=log)
             if outcome.get("action") in ("notified", "auto_sent"):
                 handled += 1
                 if log:

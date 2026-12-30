@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.6.1",
-  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令（回复/发/取消/草稿/看/信任/不信任/白名单/开启/关闭自动发送）；设置自动检测，无个人默认值。",
+  "version": "0.6.2",
+  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令与内置 orca_qa.py（不依赖 ~/.local/bin 或外部脚本）；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"
   },
@@ -172,9 +172,9 @@
       {
         "key": "orcaQaCommand",
         "title": "orca-qa 命令",
-        "description": "orcaQaCommand（默认 ~/.local/bin/orca-qa）：把系统问题交给 Orca 值班会话的命令，需支持 --question/--asker/--source/--timeout/--json。",
+        "description": "orcaQaCommand（默认留空=使用插件内置 bridge/orca_qa.py，按插件安装目录解析并可用 python3 调用）：把系统问题交给 Orca 值班会话的命令；可填自定义命令作为兼容覆盖（需支持 --question/--asker/--source/--timeout/--json）。",
         "type": "string",
-        "default": "~/.local/bin/orca-qa"
+        "default": ""
       },
       {
         "key": "autoSend.enabled",

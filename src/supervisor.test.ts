@@ -554,3 +554,22 @@ test('setConfig restarts the child when child-env settings change', async () => 
     await supervisor.stop()
   }
 })
+
+test('forwards the plugin root as FEISHU_QA_SCRIPT for the built-in orca_qa.py', async () => {
+  const harness = makeHarness()
+  const supervisor = new BridgeSupervisor({
+    settings: settings({ manageBridge: true }),
+    deps: harness.deps,
+    pluginRoot: '/opt/orca/plugins/feishu-bridge'
+  })
+  try {
+    await supervisor.start()
+    await waitFor(() => supervisor.status().state === 'running')
+    assert.equal(
+      harness.spawnOptions[0].env.FEISHU_QA_SCRIPT,
+      '/opt/orca/plugins/feishu-bridge/bridge/orca_qa.py'
+    )
+  } finally {
+    await supervisor.stop()
+  }
+})

@@ -3,6 +3,8 @@ import {
   DEFAULT_SETTINGS,
   PYTHON_COMMAND,
   buildChildEnv,
+  builtinQaCommand,
+  builtinQaScriptPath,
   changedPersonalSettingKeys,
   childArgs,
   normalizeSettings,
@@ -24,7 +26,7 @@ test('defaults are generic and manage the bridge by default', () => {
   assert.equal(DEFAULT_SETTINGS.watchP2P, true)
   assert.equal(DEFAULT_SETTINGS.watchGroups, true)
   assert.equal(DEFAULT_SETTINGS.maxChats, 20)
-  assert.equal(DEFAULT_SETTINGS.orcaQaCommand, '~/.local/bin/orca-qa')
+  assert.equal(DEFAULT_SETTINGS.orcaQaCommand, '')
   assert.equal(DEFAULT_SETTINGS.autoSendEnabled, false)
   assert.equal(DEFAULT_SETTINGS.autoSendDryRun, false)
   assert.equal(DEFAULT_SETTINGS.autoSendMinConfidence, 'high')
@@ -165,4 +167,15 @@ test('personal settings are read from dotted manifest keys and only forwarded wh
 
   const next = normalizeSettings({ 'autoSend.enabled': true })
   assert.deepEqual(changedPersonalSettingKeys(normalizeSettings({}), next), ['autoSend.enabled'])
+})
+
+test('built-in orca_qa.py path is resolved from the plugin root and forwarded to the bridge', () => {
+  const script = builtinQaScriptPath('/opt/orca/plugins/feishu-bridge')
+  assert.equal(script, '/opt/orca/plugins/feishu-bridge/bridge/orca_qa.py')
+  assert.equal(builtinQaCommand('/opt/orca/plugins/feishu-bridge'), `python3 ${script}`)
+  const env = buildChildEnv(DEFAULT_SETTINGS, '/opt/orca/plugins/feishu-bridge')
+  assert.equal(env.FEISHU_QA_SCRIPT, script)
+  // Default settings do not point at ~/.local/bin/orca-qa or any external command.
+  assert.equal(env.FEISHU_ORCA_QA_COMMAND, undefined)
+  assert.equal(DEFAULT_SETTINGS.orcaQaCommand, '')
 })
