@@ -151,6 +151,14 @@ class CommandParsingTests(unittest.TestCase):
         self.assertEqual(fp.parse_bot_command("看 a1b2"), ("show", "a1b2"))
         self.assertEqual(fp.parse_bot_command("草稿"), ("list", None))
         self.assertEqual(fp.parse_bot_command("待发"), ("list", None))
+        self.assertEqual(fp.parse_bot_command("白名单"), ("whitelist", None))
+        self.assertEqual(fp.parse_bot_command("开启自动发送"), ("auto_on", None))
+        self.assertEqual(fp.parse_bot_command("关闭自动发送"), ("auto_off", None))
+        self.assertEqual(fp.parse_bot_command("信任 a1b2"), ("trust", "a1b2"))
+        self.assertEqual(fp.parse_bot_command("信任 #a1b2"), ("trust", "a1b2"))
+        self.assertEqual(fp.parse_bot_command("不信任 a1b2"), ("distrust", "a1b2"))
+        self.assertEqual(fp.parse_bot_command("不信任 群名称"), ("distrust", "群名称"))
+        self.assertEqual(fp.parse_bot_command("不信任 oc_abc123"), ("distrust", "oc_abc123"))
         self.assertIsNone(fp.parse_bot_command("请帮我看看这个"))
         self.assertEqual(fp.parse_bot_command("发吧"), ("send_latest", None))
 
@@ -346,6 +354,143 @@ class DraftAndReactionTests(BaseCase):
         self.assertTrue(fp.handle_bot_command(cfg, store, audit, "回复", "oc_owner_chat", "om_c5"))
         self.assertEqual(store.snapshot()["drafts"][-1]["status"], "sent")
         self.assertEqual(len([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"]), 1)
+
+    def _seed_whitelist_drafts(self, cfg):
+        store = fp.DraftStore(cfg["draft_store"])
+        with store.locked() as doc:
+            doc["drafts"].extend([
+                {
+                    "id": "g1g1", "chat_type": "group", "chat_id": "oc_group_1", "chat_name": "系统交流群",
+                    "sender": "成员甲", "sender_id": "ou_m1", "message_id": "om_g1",
+                    "question": "群问题？", "answer": "群答案", "status": "pending",
+                    "created_at": fp.now_iso(), "confidence": "high", "evidence": ["doc.md"],
+                },
+                {
+                    "id": "p2p2", "chat_type": "p2p", "chat_id": "oc_dm_1", "chat_name": "同事乙",
+                    "sender": "同事乙", "sender_id": "ou_p1", "message_id": "om_p1",
+                    "question": "私聊问题？", "answer": "私聊答案", "status": "pending",
+                    "created_at": fp.now_iso(), "confidence": "high", "evidence": ["doc.md"],
+                },
+            ])
+            store.save(doc)
+        return store
+
+    def _write_bridge_config(self, auto_send):
+        path = os.path.join(self.home, "feishu", "bridge-config.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"ownerOpenId": "ou_owner", "ownerChatId": "oc_owner_chat", "autoSend": auto_send}, f)
+        return path
+
+    def _read_bridge_config(self):
+        path = os.path.join(self.home, "feishu", "bridge-config.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_whitelist_trust_distrust_and_toggle_commands(self):
+        cfg_doc = {
+            "autoSend": {
+                "enabled": True, "dryRun": True, "minConfidence": "high",
+                "allowedChats": [], "maxPerHour": 5,
+            }
+        }
+        self._write_bridge_config(cfg_doc["autoSend"])
+        cfg = self.make_config(doc=cfg_doc)
+        store = self._seed_whitelist_drafts(cfg)
+        state = fp.StateStore(cfg["state_file"])
+        audit = fp.AuditLog(cfg["audit_log"])
+
+        # Whitelist empty + can't enable.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "白名单", "oc_owner_chat", "om_w1", state=state))
+        self.assertIn("白名单：空", self._last_markdown(self.lark_calls()[-1]))
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "开启自动发送", "oc_owner_chat", "om_w2", state=state))
+        self.assertIn("白名单为空", self._last_markdown(self.lark_calls()[-1]))
+        self.assertTrue(cfg["auto_send"]["dry_run"])
+
+        # Trust a group draft: adds chat_id, persists config, updates state and receipt.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "信任 g1g1", "oc_owner_chat", "om_w3", state=state))
+        reply = self._last_markdown(self.lark_calls()[-1])
+        self.assertIn("已信任 系统交流群", reply)
+        self.assertIn("dryRun=true", reply)
+        self.assertIn("开启自动发送", reply)
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], ["oc_group_1"])
+        saved = self._read_bridge_config()
+        self.assertEqual(saved["autoSend"]["allowedChats"], ["oc_group_1"])
+        self.assertEqual(saved["autoSend"]["dryRun"], True)
+        state_doc = state.data
+        self.assertEqual(state_doc["autoSend"]["allowedChats"], ["oc_group_1"])
+
+        # Trust a p2p draft: label 私聊：某人.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "信任 p2p2", "oc_owner_chat", "om_w4", state=state))
+        reply = self._last_markdown(self.lark_calls()[-1])
+        self.assertIn("已信任 私聊：同事乙", reply)
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], ["oc_group_1", "oc_dm_1"])
+        self.assertEqual(self._read_bridge_config()["autoSend"]["allowedChats"], ["oc_group_1", "oc_dm_1"])
+
+        # Whitelist lists names, ids and policy.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "白名单", "oc_owner_chat", "om_w5", state=state))
+        listing = self._last_markdown(self.lark_calls()[-1])
+        self.assertIn("enabled=true", listing)
+        self.assertIn("dryRun=true", listing)
+        self.assertIn("minConfidence=high", listing)
+        self.assertIn("系统交流群（oc_group_1）", listing)
+        self.assertIn("私聊：同事乙（oc_dm_1）", listing)
+
+        # Enable actual auto-send: dryRun=false, persisted.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "开启自动发送", "oc_owner_chat", "om_w6", state=state))
+        self.assertTrue(cfg["auto_send"]["enabled"])
+        self.assertFalse(cfg["auto_send"]["dry_run"])
+        saved = self._read_bridge_config()["autoSend"]
+        self.assertEqual(saved["enabled"], True)
+        self.assertEqual(saved["dryRun"], False)
+        self.assertEqual(state.data["autoSend"]["dryRun"], False)
+
+        # Trust receipt now reports dryRun=false.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "信任 g1g1", "oc_owner_chat", "om_w7", state=state))
+        self.assertIn("dryRun=false", self._last_markdown(self.lark_calls()[-1]))
+
+        # Disable auto-send: enabled=false, dryRun=true.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "关闭自动发送", "oc_owner_chat", "om_w8", state=state))
+        self.assertFalse(cfg["auto_send"]["enabled"])
+        self.assertTrue(cfg["auto_send"]["dry_run"])
+        saved = self._read_bridge_config()["autoSend"]
+        self.assertEqual(saved["enabled"], False)
+        self.assertEqual(saved["dryRun"], True)
+        self.assertIn("已关闭自动发送", self._last_markdown(self.lark_calls()[-1]))
+
+        # Distrust by group name, by chat_id, and by draft id.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "不信任 系统交流群", "oc_owner_chat", "om_w9", state=state))
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], ["oc_dm_1"])
+        self.assertEqual(self._read_bridge_config()["autoSend"]["allowedChats"], ["oc_dm_1"])
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "不信任 oc_dm_1", "oc_owner_chat", "om_w10", state=state))
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], [])
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "不信任 系统交流群", "oc_owner_chat", "om_w11", state=state))
+        self.assertIn("白名单里没有", self._last_markdown(self.lark_calls()[-1]))
+
+        # Trust then distrust by draft id.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "信任 p2p2", "oc_owner_chat", "om_w12", state=state))
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], ["oc_dm_1"])
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "不信任 p2p2", "oc_owner_chat", "om_w13", state=state))
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], [])
+
+        with open(cfg["audit_log"], encoding="utf-8") as f:
+            events = [json.loads(line) for line in f if line.strip()]
+        names = [e.get("event") for e in events]
+        self.assertIn("auto_send_trust", names)
+        self.assertIn("auto_send_distrust", names)
+        self.assertIn("auto_send_on", names)
+        self.assertIn("auto_send_off", names)
+
+    def test_trust_unknown_draft_and_notification_footer(self):
+        cfg = self.make_config()
+        store = self._seed_pending(cfg)
+        audit = fp.AuditLog(cfg["audit_log"])
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "信任 9999", "oc_owner_chat", "om_u1"))
+        self.assertIn("没有草稿 #9999", self._last_markdown(self.lark_calls()[-1]))
+
+        draft = store.snapshot()["drafts"][0]
+        text = fp.format_draft_notification(draft)
+        self.assertIn("回复「信任 a1b2」以后这个会话可自动发高置信答案。", text)
 
     def _last_markdown(self, call):
         return call.get("markdown", "") if isinstance(call, dict) else ""

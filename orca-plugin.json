@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.6.0",
-  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则；设置自动检测，无个人默认值。",
+  "version": "0.6.1",
+  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令（回复/发/取消/草稿/看/信任/不信任/白名单/开启/关闭自动发送）；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"
   },
@@ -179,14 +179,14 @@
       {
         "key": "autoSend.enabled",
         "title": "autoSend 自动发送",
-        "description": "autoSend.enabled（默认 false）：只有命中全部规则（minConfidence、uncertain/sensitive=false、evidence 非空、allowedChats、denyKeywords、maxPerHour、未重复、无不确定措辞）才以主人身份自动回复。规则在桥内判定，不靠模型。",
+        "description": "autoSend.enabled（默认 false）：只有命中全部规则（minConfidence、uncertain/sensitive=false、evidence 非空、allowedChats、denyKeywords、maxPerHour、未重复、无不确定措辞）才以主人身份自动回复。规则在桥内判定，不靠模型。也可在飞书回复 bot「开启自动发送」/「关闭自动发送」切换（写回 bridge-config.json；Settings 显式设置优先）。",
         "type": "boolean",
         "default": false
       },
       {
         "key": "autoSend.dryRun",
         "title": "autoSend 观察模式（dryRun）",
-        "description": "autoSend.dryRun（默认 false）：只记录「would auto send」并保留草稿通知，不实际发送。",
+        "description": "autoSend.dryRun（默认 false）：只记录「would auto send」并保留草稿通知，不实际发送。飞书回复「开启自动发送」会关闭 dryRun 并启用；「关闭自动发送」会恢复 enabled=false、dryRun=true。",
         "type": "boolean",
         "default": false
       },
@@ -210,7 +210,7 @@
       {
         "key": "autoSend.allowedChats",
         "title": "autoSend 白名单会话",
-        "description": "autoSend.allowedChats（默认空=不允许自动发）：允许自动发送的 chat_id 列表，逗号分隔（如 oc_aaa,oc_bbb）。",
+        "description": "autoSend.allowedChats（默认空=不允许自动发）：允许自动发送的 chat_id 列表，逗号分隔（如 oc_aaa,oc_bbb）。也可在飞书回复 bot「信任 <草稿号>」加入、「不信任 <草稿号|群名|chat_id>」移除（写回 bridge-config.json；Settings 显式设置优先）。",
         "type": "string",
         "default": ""
       },

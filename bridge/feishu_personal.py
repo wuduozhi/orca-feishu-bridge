@@ -60,7 +60,12 @@ ID_RE = r"([A-Za-z0-9][A-Za-z0-9_-]{0,31})"
 SEND_ID_RE = re.compile(r"^(?:发|发送|回|回复)\s*#?" + ID_RE + r"$")
 CANCEL_RE = re.compile(r"^取消\s*#?" + ID_RE + r"$")
 SHOW_RE = re.compile(r"^看\s*#?" + ID_RE + r"$")
+TRUST_RE = re.compile(r"^信任\s*#?" + ID_RE + r"$")
+DISTRUST_RE = re.compile(r"^不信任\s+(.+)$")
 LIST_COMMANDS = {"草稿", "待发"}
+WHITELIST_COMMANDS = {"白名单"}
+AUTO_ON_COMMANDS = {"开启自动发送"}
+AUTO_OFF_COMMANDS = {"关闭自动发送"}
 ERROR_LINE_RE = re.compile(r"error|failed|失败|错误|异常|timeout|crash", re.I)
 
 
@@ -336,6 +341,65 @@ def build_config(home, env, doc, owner_open_id="", owner_chat_id=""):
             "uncertain_phrases": uncertain_phrases,
         },
     }
+
+
+def auto_send_state_view(cfg):
+    policy = cfg["auto_send"]
+    return {
+        "enabled": bool(policy["enabled"]),
+        "dryRun": bool(policy["dry_run"]),
+        "minConfidence": policy["min_confidence"],
+        "allowedChats": list(policy["allowed_chats"]),
+        "denyKeywords": list(policy["deny_keywords"]),
+        "maxPerHour": int(policy["max_per_hour"]),
+        "uncertainPhrases": list(policy["uncertain_phrases"]),
+    }
+
+
+def publish_auto_send_state(cfg, state):
+    """Update the panel state file with the effective autoSend policy."""
+    if state is None:
+        return
+
+    def mutate(doc):
+        doc["autoSend"] = auto_send_state_view(cfg)
+
+    state.update(mutate)
+
+
+def bridge_config_path(cfg):
+    home = str(cfg.get("home") or "").strip()
+    if not home:
+        return ""
+    return os.path.join(home, "feishu", "bridge-config.json")
+
+
+def persist_auto_send_config(cfg):
+    """Write autoSend runtime changes back to bridge-config.json (preserving other keys)."""
+    path = bridge_config_path(cfg)
+    if not path:
+        return False
+    doc = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                return False
+            doc = loaded
+        except Exception:
+            return False
+    auto = doc.get("autoSend") if isinstance(doc.get("autoSend"), dict) else {}
+    policy = cfg["auto_send"]
+    auto["enabled"] = bool(policy["enabled"])
+    auto["dryRun"] = bool(policy["dry_run"])
+    auto["allowedChats"] = list(policy["allowed_chats"])
+    doc["autoSend"] = auto
+    try:
+        save_json_atomic(path, doc, mode=0o600)
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1162,6 +1226,7 @@ def format_draft_notification(draft, decision=None):
             lines.append("autoSend：未自动发送（" + "；".join(decision.get("reasons") or [])[:300] + "）")
     lines.append("")
     lines.append("👉 给这条消息点 👍 / ✅ reaction，我就以你的身份发给对方；也可以回复「回复」或「发 <id>」；「取消 <id>」作废。")
+    lines.append(f"回复「信任 {draft.get('id')}」以后这个会话可自动发高置信答案。")
     return "\n".join(lines)
 
 
@@ -1351,6 +1416,12 @@ def parse_bot_command(text):
     low = raw.lower()
     if low in LIST_COMMANDS:
         return ("list", None)
+    if low in WHITELIST_COMMANDS:
+        return ("whitelist", None)
+    if low in AUTO_ON_COMMANDS:
+        return ("auto_on", None)
+    if low in AUTO_OFF_COMMANDS:
+        return ("auto_off", None)
     if low in SEND_LATEST_COMMANDS:
         return ("send_latest", None)
     match = SEND_ID_RE.match(raw)
@@ -1362,6 +1433,12 @@ def parse_bot_command(text):
     match = SHOW_RE.match(raw)
     if match:
         return ("show", match.group(1))
+    match = TRUST_RE.match(raw)
+    if match:
+        return ("trust", match.group(1))
+    match = DISTRUST_RE.match(raw)
+    if match:
+        return ("distrust", match.group(1).strip())
     return None
 
 
@@ -1376,12 +1453,189 @@ def _draft_brief(draft):
     return f"#{draft.get('id')} | {kind} | {name} | {draft.get('sender')} | {str(draft.get('question') or '')[:60]}"
 
 
-def handle_bot_command(cfg, store, audit, text, chat_id, message_id):
+def draft_chat_label(draft):
+    """Human-readable label for a draft's source chat (group name or 私聊：某人)."""
+    if draft.get("chat_type") == "group":
+        return str(draft.get("chat_name") or draft.get("chat_id") or "未知群")
+    name = draft.get("sender") or draft.get("chat_name") or draft.get("chat_id") or "未知"
+    return f"私聊：{name}"
+
+
+def chat_label_for_id(drafts, chat_id):
+    for draft in reversed(drafts):
+        if isinstance(draft, dict) and str(draft.get("chat_id") or "") == str(chat_id):
+            return draft_chat_label(draft)
+    return str(chat_id)
+
+
+def find_chat_by_target(drafts, target):
+    """Resolve a draft id, chat_id or chat/group name to a draft (latest match)."""
+    needle = str(target or "").strip().lstrip("#")
+    if not needle:
+        return None
+    draft = find_draft(drafts, needle)
+    if draft is not None:
+        return draft
+    for item in reversed(drafts):
+        if isinstance(item, dict) and str(item.get("chat_id") or "") == needle:
+            return item
+    low = needle.lower()
+    for item in reversed(drafts):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("chat_name") or "").strip()
+        if name and name.lower() == low:
+            return item
+    return None
+
+
+def _allowed_chat_ids(cfg):
+    policy = cfg["auto_send"]
+    ids = []
+    for chat_id in policy.get("allowed_chats") or []:
+        value = str(chat_id or "").strip()
+        if value and value not in ids:
+            ids.append(value)
+    return ids
+
+
+def _persist_and_publish_auto_send(cfg, state, audit, event, extra=None):
+    saved = persist_auto_send_config(cfg)
+    publish_auto_send_state(cfg, state)
+    policy = cfg["auto_send"]
+    payload = {
+        "event": event,
+        "trigger": "command",
+        "auto_sent": False,
+        "enabled": bool(policy["enabled"]),
+        "dry_run": bool(policy["dry_run"]),
+        "allowed_chats": list(policy["allowed_chats"]),
+        "config_saved": bool(saved),
+    }
+    if extra:
+        payload.update(extra)
+    audit.append(payload)
+    return saved
+
+
+def handle_bot_command(cfg, store, audit, text, chat_id, message_id, state=None):
     """Return True when the message was an owner command and was handled here."""
     parsed = parse_bot_command(text)
     if parsed is None:
         return False
     command, arg = parsed
+    if command == "trust":
+        snapshot = store.snapshot()
+        drafts = snapshot.get("drafts", [])
+        draft = find_draft(drafts, arg)
+        if draft is None:
+            reply = f"没有草稿 #{arg}，可回复「草稿」查看待发草稿。"
+        else:
+            target_chat = str(draft.get("chat_id") or "").strip()
+            if not target_chat:
+                reply = f"草稿 #{arg} 没有会话 chat_id，无法加入白名单。"
+            else:
+                policy = cfg["auto_send"]
+                label = draft_chat_label(draft)
+                allowed = _allowed_chat_ids(cfg)
+                added = target_chat not in allowed
+                if added:
+                    allowed.append(target_chat)
+                policy["allowed_chats"] = allowed
+                if added:
+                    _persist_and_publish_auto_send(
+                        cfg, state, audit, "auto_send_trust",
+                        {"chat_id": target_chat, "chat_label": label, "draft_id": draft.get("id")},
+                    )
+                dry = "true" if policy.get("dry_run") else "false"
+                reply = f"已信任 {label}，以后这里的高置信系统问题可自动发（当前 autoSend dryRun={dry}）"
+                if not added:
+                    reply += "（该会话已在白名单中）"
+                if policy.get("dry_run"):
+                    reply += "。回复「开启自动发送」可关闭 dryRun 并开始自动发送。"
+                elif not policy.get("enabled"):
+                    reply += "。autoSend.enabled=false，回复「开启自动发送」启用。"
+                else:
+                    reply += "。"
+        _reply_command(cfg, chat_id, reply, message_id)
+        return True
+    if command == "distrust":
+        snapshot = store.snapshot()
+        drafts = snapshot.get("drafts", [])
+        target = str(arg or "").strip().lstrip("#")
+        draft = find_chat_by_target(drafts, target)
+        policy = cfg["auto_send"]
+        allowed = _allowed_chat_ids(cfg)
+        candidates = []
+        if draft is not None and draft.get("chat_id"):
+            candidates.append(str(draft.get("chat_id")))
+        if target in allowed and target not in candidates:
+            candidates.append(target)
+        removed = [cid for cid in candidates if cid in allowed]
+        if not removed:
+            reply = f"白名单里没有「{target}」（可用「白名单」查看当前白名单）。"
+        else:
+            for cid in removed:
+                allowed.remove(cid)
+            policy["allowed_chats"] = allowed
+            _persist_and_publish_auto_send(
+                cfg, state, audit, "auto_send_distrust",
+                {"chat_ids": removed, "target": target},
+            )
+            labels = []
+            for cid in removed:
+                label = chat_label_for_id(drafts, cid)
+                labels.append(f"{label}（{cid}）" if label != cid else cid)
+            reply = "已取消信任 " + "、".join(labels)
+        _reply_command(cfg, chat_id, reply, message_id)
+        return True
+    if command == "whitelist":
+        snapshot = store.snapshot()
+        drafts = snapshot.get("drafts", [])
+        policy = cfg["auto_send"]
+        allowed = _allowed_chat_ids(cfg)
+        policy["allowed_chats"] = allowed
+        lines = [
+            "autoSend："
+            f"enabled={'true' if policy.get('enabled') else 'false'} · "
+            f"dryRun={'true' if policy.get('dry_run') else 'false'} · "
+            f"minConfidence={policy.get('min_confidence')} · "
+            f"maxPerHour={policy.get('max_per_hour')}"
+        ]
+        if not allowed:
+            lines.append("白名单：空（不允许自动发送）")
+            lines.append("回复「信任 <草稿号>」把草稿来源会话加入白名单。")
+        else:
+            lines.append(f"白名单（{len(allowed)}）：")
+            for cid in allowed:
+                label = chat_label_for_id(drafts, cid)
+                lines.append(f"- {label}（{cid}）" if label != cid else f"- {cid}")
+        _reply_command(cfg, chat_id, "\n".join(lines), message_id)
+        return True
+    if command == "auto_on":
+        policy = cfg["auto_send"]
+        allowed = _allowed_chat_ids(cfg)
+        policy["allowed_chats"] = allowed
+        if not allowed:
+            reply = "白名单为空，先回复「信任 <草稿号>」把会话加入白名单，再开启自动发送。"
+        else:
+            policy["enabled"] = True
+            policy["dry_run"] = False
+            _persist_and_publish_auto_send(cfg, state, audit, "auto_send_on")
+            reply = (
+                "已开启自动发送（autoSend.enabled=true，dryRun=false；"
+                f"白名单 {len(allowed)} 个会话）。"
+            )
+        _reply_command(cfg, chat_id, reply, message_id)
+        return True
+    if command == "auto_off":
+        policy = cfg["auto_send"]
+        policy["enabled"] = False
+        policy["dry_run"] = True
+        _persist_and_publish_auto_send(cfg, state, audit, "auto_send_off")
+        reply = "已关闭自动发送（autoSend.enabled=false，dryRun=true；草稿仍会通知你手动确认）。"
+        _reply_command(cfg, chat_id, reply, message_id)
+        return True
     if command == "list":
         snapshot = store.snapshot()
         pending = pending_drafts(snapshot.get("drafts", []))
@@ -1526,20 +1780,11 @@ def watch_once(cfg, store, state, audit, log=None):
 
 def watch_loop(cfg, store, state, audit, log=None, stop_event=None):
     pw = cfg["personal_watch"]
-    policy = cfg["auto_send"]
 
     def publish_config(doc):
         doc["personalWatch"]["enabled"] = bool(pw["enabled"])
         doc["personalWatch"]["stateFile"] = cfg["cursor_file"]
-        doc["autoSend"] = {
-            "enabled": bool(policy["enabled"]),
-            "dryRun": bool(policy["dry_run"]),
-            "minConfidence": policy["min_confidence"],
-            "allowedChats": list(policy["allowed_chats"]),
-            "denyKeywords": list(policy["deny_keywords"]),
-            "maxPerHour": int(policy["max_per_hour"]),
-            "uncertainPhrases": list(policy["uncertain_phrases"]),
-        }
+        doc["autoSend"] = auto_send_state_view(cfg)
 
     state.update(publish_config)
     if not pw["enabled"]:

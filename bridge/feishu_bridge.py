@@ -457,7 +457,7 @@ def forward(evt, seen):
         try:
             if handle_bot_command(
                 PERSONAL_CONFIG, PERSONAL_STORE, PERSONAL_AUDIT, text,
-                evt.get("chat_id") or OWNER_CHAT_ID, msg_id,
+                evt.get("chat_id") or OWNER_CHAT_ID, msg_id, state=PERSONAL_STATE,
             ):
                 seen.add(msg_id)
                 save_seen(seen)
@@ -555,7 +555,7 @@ def sweep_once(seen):
             try:
                 if handle_bot_command(
                     PERSONAL_CONFIG, PERSONAL_STORE, PERSONAL_AUDIT, text,
-                    m.get("chat_id") or OWNER_CHAT_ID, mid,
+                    m.get("chat_id") or OWNER_CHAT_ID, mid, state=PERSONAL_STATE,
                 ):
                     seen.add(mid)
                     save_seen(seen)
