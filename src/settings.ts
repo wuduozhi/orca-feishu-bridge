@@ -27,6 +27,14 @@ export interface BridgeSettings {
   watchGroups: boolean
   maxChats: number
   orcaQaCommand: string
+  /** Optional QA prompt template text (placeholders {asker}/{source}/{question}). */
+  qaPrompt: string
+  /** Optional QA prompt template file path (takes precedence over a template file only). */
+  qaPromptFile: string
+  /** Optional domain phrase substituted into the default QA prompt template. */
+  qaDomain: string
+  /** Optional short example phrase substituted into the default QA prompt template. */
+  qaExample: string
   /** autoSend policy (always evaluated in the bridge, never by the model). */
   autoSendEnabled: boolean
   autoSendDryRun: boolean
@@ -67,6 +75,10 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   watchGroups: true,
   maxChats: 20,
   orcaQaCommand: '',
+  qaPrompt: '',
+  qaPromptFile: '',
+  qaDomain: '',
+  qaExample: '',
   autoSendEnabled: false,
   autoSendDryRun: false,
   autoSendMinConfidence: 'high',
@@ -93,6 +105,10 @@ export const PERSONAL_SETTING_FIELDS: {
   { field: 'watchGroups', key: 'personalWatch.watchGroups', env: 'FEISHU_WATCH_GROUPS' },
   { field: 'maxChats', key: 'personalWatch.maxChats', env: 'FEISHU_MAX_CHATS' },
   { field: 'orcaQaCommand', key: 'orcaQaCommand', env: 'FEISHU_ORCA_QA_COMMAND' },
+  { field: 'qaPrompt', key: 'qaPrompt', env: 'FEISHU_QA_INSTRUCTION' },
+  { field: 'qaPromptFile', key: 'qaPromptFile', env: 'FEISHU_QA_PROMPT_FILE' },
+  { field: 'qaDomain', key: 'qaDomain', env: 'FEISHU_QA_DOMAIN' },
+  { field: 'qaExample', key: 'qaExample', env: 'FEISHU_QA_EXAMPLE' },
   { field: 'autoSendEnabled', key: 'autoSend.enabled', env: 'FEISHU_AUTO_SEND_ENABLED' },
   { field: 'autoSendDryRun', key: 'autoSend.dryRun', env: 'FEISHU_AUTO_SEND_DRY_RUN' },
   { field: 'autoSendMinConfidence', key: 'autoSend.minConfidence', env: 'FEISHU_AUTO_SEND_MIN_CONFIDENCE' },
@@ -198,6 +214,10 @@ export function normalizeSettings(
     watchGroups: bool('personalWatch.watchGroups', 'watchGroups', DEFAULT_SETTINGS.watchGroups),
     maxChats: numField('personalWatch.maxChats', 'maxChats', DEFAULT_SETTINGS.maxChats),
     orcaQaCommand: strField('orcaQaCommand', 'orcaQaCommand', DEFAULT_SETTINGS.orcaQaCommand),
+    qaPrompt: strField('qaPrompt', 'qaPrompt', DEFAULT_SETTINGS.qaPrompt),
+    qaPromptFile: strField('qaPromptFile', 'qaPromptFile', DEFAULT_SETTINGS.qaPromptFile),
+    qaDomain: strField('qaDomain', 'qaDomain', DEFAULT_SETTINGS.qaDomain),
+    qaExample: strField('qaExample', 'qaExample', DEFAULT_SETTINGS.qaExample),
     autoSendEnabled: bool('autoSend.enabled', 'autoSendEnabled', DEFAULT_SETTINGS.autoSendEnabled),
     autoSendDryRun: bool('autoSend.dryRun', 'autoSendDryRun', DEFAULT_SETTINGS.autoSendDryRun),
     autoSendMinConfidence: minConfidence,

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.6.3",
-  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令与内置 orca_qa.py；外部群/外部会话只出草稿并提示手动复制（不冒充主人发消息）；设置自动检测，无个人默认值。",
+  "version": "0.6.4",
+  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令与内置可配置提示词的 orca_qa.py；外部群/外部会话只出草稿并提示手动复制（不冒充主人发消息）；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"
   },
@@ -173,6 +173,35 @@
         "key": "orcaQaCommand",
         "title": "orca-qa 命令",
         "description": "orcaQaCommand（默认留空=使用插件内置 bridge/orca_qa.py，按插件安装目录解析并可用 python3 调用）：把系统问题交给 Orca 值班会话的命令；可填自定义命令作为兼容覆盖（需支持 --question/--asker/--source/--timeout/--json）。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "qaPrompt",
+        "title": "QA 提示词模板（可选）",
+        "description": "可选：覆盖内置 QA 提示词模板；支持占位符 {asker} {source} {question}（默认模板另支持 {domain} {example} {kb_step} {docs_step}）。留空使用内置通用模板（或 bridge-config.json 的 qa.instruction / qa.promptFile）。",
+        "type": "string",
+        "default": "",
+        "multiline": true
+      },
+      {
+        "key": "qaPromptFile",
+        "title": "QA 提示词模板文件（可选）",
+        "description": "可选：QA 提示词模板文件路径（~ 可展开；相对路径按 bot home 解析）。留空不读取文件。环境变量 FEISHU_QA_PROMPT_FILE。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "qaDomain",
+        "title": "QA 领域描述（可选）",
+        "description": "可选：默认模板里的领域描述（如「内部系统」）；留空默认「内部系统」。环境变量 FEISHU_QA_DOMAIN。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "qaExample",
+        "title": "QA 短问题示例（可选）",
+        "description": "可选：默认模板里提示「短名词短语也算相关」的示例（如某个系统简称+架构）；留空则不出现具体示例。环境变量 FEISHU_QA_EXAMPLE。",
         "type": "string",
         "default": ""
       },

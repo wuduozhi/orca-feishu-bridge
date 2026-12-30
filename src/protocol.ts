@@ -58,6 +58,10 @@ export interface BridgeSettingsView {
   watchGroups: boolean
   maxChats: number
   orcaQaCommand: string
+  qaPrompt: string
+  qaPromptFile: string
+  qaDomain: string
+  qaExample: string
   autoSendEnabled: boolean
   autoSendDryRun: boolean
   autoSendMinConfidence: string

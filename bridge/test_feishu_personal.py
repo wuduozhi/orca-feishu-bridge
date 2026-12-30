@@ -141,6 +141,60 @@ class ConfigTests(BaseCase):
         self.assertTrue(cfg["draft_store"].endswith("custom/drafts.json"))
 
 
+    def test_qa_prompt_config_and_env_propagation(self):
+        doc = {"qa": {
+            "instruction": "配置模板 {question}",
+            "promptFile": "/tmp/cfg-prompt.md",
+            "domain": "配置领域",
+            "example": "配置示例",
+            "docsRoot": "~/docs",
+        }}
+        cfg = self.make_config(doc=doc)
+        self.assertEqual(cfg["qa"]["instruction"], "配置模板 {question}")
+        self.assertEqual(cfg["qa"]["prompt_file"], "/tmp/cfg-prompt.md")
+        self.assertEqual(cfg["qa"]["domain"], "配置领域")
+        self.assertEqual(cfg["qa"]["example"], "配置示例")
+        self.assertEqual(cfg["qa"]["docs_root"], "~/docs")
+
+        env = {
+            "FEISHU_QA_INSTRUCTION": "环境模板 {question}",
+            "FEISHU_QA_PROMPT_FILE": "/tmp/env-prompt.md",
+            "FEISHU_QA_DOMAIN": "环境领域",
+            "FEISHU_QA_EXAMPLE": "环境示例",
+        }
+        cfg2 = self.make_config(env=env, doc=doc)
+        self.assertEqual(cfg2["qa"]["instruction"], "环境模板 {question}")
+        self.assertEqual(cfg2["qa"]["prompt_file"], "/tmp/env-prompt.md")
+        self.assertEqual(cfg2["qa"]["domain"], "环境领域")
+        self.assertEqual(cfg2["qa"]["example"], "环境示例")
+
+        # run_qa forwards the QA prompt options to the built-in/custom script via env.
+        script = os.path.join(self.bin_dir, "fake-qa-env.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent("""#!/usr/bin/env python3
+import json, os
+keys = ["FEISHU_BOT_HOME", "FEISHU_QA_INSTRUCTION", "FEISHU_QA_PROMPT_FILE",
+        "FEISHU_QA_DOMAIN", "FEISHU_QA_EXAMPLE", "FEISHU_QA_DOCS_ROOT"]
+print(json.dumps({
+    "ok": True,
+    "answer": json.dumps({k: os.environ.get(k) for k in keys}, ensure_ascii=False),
+    "confidence": "high", "confidence_reason": "env", "evidence": ["x"],
+    "uncertain": False, "sensitive": False, "relevant": True,
+}, ensure_ascii=False))
+"""))
+        os.chmod(script, 0o755)
+        cfg3 = self.make_config(env={"FEISHU_QA_SCRIPT": script, **env}, doc=doc)
+        result = fp.run_qa(cfg3, {"chat_type": "p2p", "chat_id": "oc_x", "chat_name": "x",
+                                  "sender": "x", "content": "q"})
+        self.assertTrue(result["ok"], result)
+        seen = json.loads(result["answer"])
+        self.assertEqual(seen["FEISHU_BOT_HOME"], self.home)
+        self.assertEqual(seen["FEISHU_QA_INSTRUCTION"], "环境模板 {question}")
+        self.assertEqual(seen["FEISHU_QA_PROMPT_FILE"], "/tmp/env-prompt.md")
+        self.assertEqual(seen["FEISHU_QA_DOMAIN"], "环境领域")
+        self.assertEqual(seen["FEISHU_QA_EXAMPLE"], "环境示例")
+        self.assertEqual(seen["FEISHU_QA_DOCS_ROOT"], "~/docs")
+
     def test_built_in_qa_script_env_is_used_and_no_external_default(self):
         script = os.path.join(SCRIPT_DIR, "orca_qa.py")
         cfg = self.make_config(env={"FEISHU_QA_SCRIPT": script})
@@ -1101,6 +1155,97 @@ class OrcaQaParsingTests(unittest.TestCase):
         self.assertTrue(parsed["uncertain"])
         self.assertEqual(parsed["evidence"], [])
         self.assertFalse(parsed["structured"])
+
+
+class OrcaQaInstructionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("orca_qa", os.path.join(SCRIPT_DIR, "orca_qa.py"))
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def _clean_env(self):
+        keys = (
+            "FEISHU_QA_INSTRUCTION", "FEISHU_QA_PROMPT_FILE", "FEISHU_QA_DOMAIN",
+            "FEISHU_QA_EXAMPLE", "FEISHU_QA_DOCS_ROOT", "FEISHU_QA_KB_SEARCH_COMMAND",
+        )
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in keys:
+            os.environ.pop(key, None)
+
+    def test_default_template_is_generic_and_renders_placeholders(self):
+        self._clean_env()
+        root = tempfile.mkdtemp(prefix="orca-qa-instr-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", os.path.join(root, "missing.json")):
+            text = self.mod.build_instruction("如何配置权限？", "张三", "私聊")
+        self.assertIn("如何配置权限？", text)
+        self.assertIn("张三", text)
+        self.assertIn("私聊", text)
+        self.assertIn("内部系统", text)
+        self.assertNotIn("teleops", text.lower())
+        self.assertNotIn("公司内部系统", text)
+        self.assertNotIn("{question}", text)
+        self.assertNotIn("{asker}", text)
+        self.assertNotIn("{source}", text)
+        self.assertIn('"relevant": true', text)
+        # Literal JSON braces in the template survive rendering.
+        self.assertIn('"confidence": "high"', text)
+
+    def test_custom_instruction_env_and_domain_example(self):
+        self._clean_env()
+        root = tempfile.mkdtemp(prefix="orca-qa-instr-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.environ["FEISHU_QA_INSTRUCTION"] = "自定义模板｜{asker}｜{source}｜{question}｜领域={domain}"
+        os.environ["FEISHU_QA_DOMAIN"] = "内部业务平台"
+        os.environ["FEISHU_QA_EXAMPLE"] = "某系统架构"
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", os.path.join(root, "missing.json")):
+            text = self.mod.build_instruction("Q?", "李四", "群：测试")
+        self.assertEqual(text, "自定义模板｜李四｜群：测试｜Q?｜领域=内部业务平台")
+
+        # Default template uses domain/example when provided.
+        os.environ.pop("FEISHU_QA_INSTRUCTION")
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", os.path.join(root, "missing.json")):
+            default_with_example = self.mod.build_instruction("某系统架构是什么？", "李四", "群")
+        self.assertIn("内部业务平台", default_with_example)
+        self.assertIn("哪怕只是像「某系统架构」这样的短名词短语", default_with_example)
+
+    def test_prompt_file_env_and_bridge_config_instruction(self):
+        self._clean_env()
+        root = tempfile.mkdtemp(prefix="orca-qa-instr-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        prompt_file = os.path.join(root, "prompt.md")
+        with open(prompt_file, "w", encoding="utf-8") as f:
+            f.write("文件模板：{asker} 在 {source} 问 {question}\n保留字面花括号 {\"answer\": true}")
+        os.environ["FEISHU_QA_PROMPT_FILE"] = prompt_file
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", os.path.join(root, "missing.json")):
+            text = self.mod.build_instruction("怎么用？", "王五", "私聊")
+        self.assertIn("文件模板：王五 在 私聊 问 怎么用？", text)
+        self.assertIn('{"answer": true}', text)
+
+        # Bridge-config qa.promptFile works when env is absent.
+        os.environ.pop("FEISHU_QA_PROMPT_FILE")
+        cfg_file = os.path.join(root, "bridge-config.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({"qa": {"promptFile": prompt_file}}, f)
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", cfg_file):
+            text2 = self.mod.build_instruction("怎么用？", "赵六", "群")
+        self.assertIn("文件模板：赵六 在 群 问 怎么用？", text2)
+
+        # Bridge-config qa.instruction is used when no prompt file is configured.
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({"qa": {"instruction": "配置指令模板 {question}"}}, f)
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", cfg_file):
+            text3 = self.mod.build_instruction("配置问题", "赵六", "群")
+        self.assertEqual(text3, "配置指令模板 配置问题")
+
+        # Env instruction wins over bridge-config promptFile.
+        os.environ["FEISHU_QA_INSTRUCTION"] = "环境优先 {question}"
+        with mock.patch.object(self.mod, "BRIDGE_CONFIG_PATH", cfg_file):
+            text4 = self.mod.build_instruction("P", "A", "S")
+        self.assertEqual(text4, "环境优先 P")
 
 
 if __name__ == "__main__":

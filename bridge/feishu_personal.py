@@ -328,6 +328,10 @@ def build_config(home, env, doc, owner_open_id="", owner_chat_id=""):
         "qa": {
             "docs_root": _pick_str(env, "FEISHU_QA_DOCS_ROOT", qa, "docsRoot", ""),
             "kb_search_command": _pick_str(env, "FEISHU_QA_KB_SEARCH_COMMAND", qa, "kbSearchCommand", ""),
+            "instruction": _pick_str(env, "FEISHU_QA_INSTRUCTION", qa, "instruction", ""),
+            "prompt_file": _pick_str(env, "FEISHU_QA_PROMPT_FILE", qa, "promptFile", ""),
+            "domain": _pick_str(env, "FEISHU_QA_DOMAIN", qa, "domain", ""),
+            "example": _pick_str(env, "FEISHU_QA_EXAMPLE", qa, "example", ""),
         },
         "personal_watch": {
             "enabled": _pick_bool(env, "FEISHU_PERSONAL_WATCH_ENABLED", pw, "enabled", False),
@@ -1093,10 +1097,18 @@ def run_qa(cfg, msg):
     env = dict(os.environ)
     if cfg.get("home"):
         env["FEISHU_BOT_HOME"] = str(cfg["home"])
-    for key in ("FEISHU_QA_DOCS_ROOT", "FEISHU_QA_KB_SEARCH_COMMAND"):
-        value = (cfg.get("qa") or {}).get("docs_root" if key.endswith("DOCS_ROOT") else "kb_search_command")
+    qa_cfg = cfg.get("qa") or {}
+    for env_key, field in (
+        ("FEISHU_QA_DOCS_ROOT", "docs_root"),
+        ("FEISHU_QA_KB_SEARCH_COMMAND", "kb_search_command"),
+        ("FEISHU_QA_INSTRUCTION", "instruction"),
+        ("FEISHU_QA_PROMPT_FILE", "prompt_file"),
+        ("FEISHU_QA_DOMAIN", "domain"),
+        ("FEISHU_QA_EXAMPLE", "example"),
+    ):
+        value = qa_cfg.get(field)
         if value:
-            env[key] = value
+            env[env_key] = value
     try:
         proc = subprocess.run(
             [str(x) for x in args], capture_output=True, text=True,

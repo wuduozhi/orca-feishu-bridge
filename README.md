@@ -43,6 +43,28 @@ src/*.test.ts(x)          # `orca plugin test` 单元/面板/worker 测试
 src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需要 node_modules）
 ```
 
+## 依赖
+
+### 最小可用（bot 对话桥 + 插件监管）
+
+- **Orca**：含 `orca` CLI（`orca plugin` 管理插件、`orca automations run` 触发分拣、`orca bot`/`orchestration` 供问答与主题会话使用）以及至少一个 Orca bot / bot home（标准布局 `<botHome>/{scripts/feishu_bridge.py, bot.json, feishu/, logs/, qa/}`）。
+- **lark-cli**：已以机器人身份登录（`lark-cli ... --as bot`），能消费 `im.message.receive_v1`（可选 `im.message.reaction.created_v1`），并能以 bot 身份收发消息、读取会话。`event consume` 需要本机 event bus/cron 可用。
+- **Python 3（仅标准库）**：桥脚本与内置 `bridge/orca_qa.py`、`bridge/feishu_personal.py` 只用标准库；插件以 `/usr/bin/python3 -I` 启动桥。
+- **macOS `sips`**（仅聊天记录图片缩略图）：缺失时聊天图片显示占位，不影响其它功能。
+
+### 完整个人助理（在上述基础上额外需要）
+
+- **Orca bot 与问答会话**：`orcaQaCommand` 默认使用插件内置 `bridge/orca_qa.py`，通过 `orca` CLI 自动创建/复用 `ORCA-QA Bridge` 终端与 Orca bot 的「系统问答」会话；`<botHome>/bot.json` 的 `name` 用于定位 bot（或用 `FEISHU_QA_BOT` 覆盖）。
+- **lark-cli user 授权**：个人监听以 `--as user` 读取 `im +chat-list`、`im +chat-messages-list` 与消息 `mentions`/reactions；以主人身份引用回复需 `im:message.send_as_user` 等 user 权限。**`external=true` 的外部群/外部会话受飞书 tenant policy 限制，以 user 身份发送会被 230027 `user_unauthorized` 拒绝**，因此桥对 `external` 会话只出草稿、点 👍/回复只提示手动复制，不调用 user 发送。
+- **可选 `docsRoot`**：只读文档目录（`qa.docsRoot`），供 QA 检索；`kbSearchCommand` 可另行配置，默认不依赖任何外部脚本。不配置 `docsRoot` 时 QA 仍可查通用仓库/代码。
+- **可选主题路由自动化**：仅在需要「分拣器 + 主题会话 + `topics.json`/`chat-context.md`」时配置 Orca 自动化「飞书消息处理」（prompt 用 `templates/feishu-sorter-prompt.md`）；不配置时桥仍可作为 bot 对话桥 + 个人监听/草稿/autoSend 使用。
+
+### 可选组件
+
+- **ffmpeg + whisper**：仅当自动化/语音处理流程需要转写语音消息时使用。
+- **`bridge/feishu_store.py`**：主题路由/微信桥共享文件锁工具（供分拣器/主题会话 CLI 使用）；插件桥本身不依赖它。
+- **旧外部脚本（兼容回退，非必需）**：`scripts/feishu_dm_poll.py`、`scripts/feishu_dm_draft.py`、`scripts/feishu_dm_reaction.py`、`scripts/orca_qa.py`、`scripts/kb_search.py`、`~/.local/bin/orca-qa` 均不是插件默认依赖；相关能力已内置到 `bridge/feishu_personal.py` 与 `bridge/orca_qa.py`（自定义 `orcaQaCommand`/`kbSearchCommand` 时才可能调用外部命令）。
+
 ## 新用户安装
 
 前置条件：
@@ -119,6 +141,10 @@ src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需�
 | `personalWatch.watchGroups` | `true` | 扫描最近活跃群里 @ 主人 的消息（不包含 @所有人）。 |
 | `personalWatch.maxChats` | `20` | 私聊 / 群各最多扫描最近活跃的 N 个会话。 |
 | `orcaQaCommand` | `""`（插件内置 `bridge/orca_qa.py`） | 系统问题问答命令；留空时插件把自身安装目录的 `bridge/orca_qa.py` 作为 `FEISHU_QA_SCRIPT` 传给桥，桥用 `python3` 调用（`--question/--asker/--source/--timeout/--json`），不依赖 `~/.local/bin/orca-qa` 或 bot home 脚本；填写自定义命令时优先使用它（兼容回退）。 |
+| `qaPrompt` | `""` | 可选：覆盖内置 QA 提示词模板（支持占位符 `{asker}` `{source}` `{question}`；默认模板另支持 `{domain}` `{example}` `{kb_step}` `{docs_step}`）；对应 `FEISHU_QA_INSTRUCTION` / bridge-config `qa.instruction`。 |
+| `qaPromptFile` | `""` | 可选：QA 提示词模板文件路径（`~` 可展开，相对路径按 bot home 解析）；对应 `FEISHU_QA_PROMPT_FILE` / bridge-config `qa.promptFile`。 |
+| `qaDomain` | `""`（默认「内部系统」） | 可选：默认模板中的领域描述；对应 `FEISHU_QA_DOMAIN` / bridge-config `qa.domain`。 |
+| `qaExample` | `""` | 可选：默认模板中「短名词短语也算相关」的示例；留空不出现具体示例；对应 `FEISHU_QA_EXAMPLE` / bridge-config `qa.example`。 |
 | `autoSend.enabled` | `false` | autoSend 总开关（规则在桥内判定，不靠模型）。 |
 | `autoSend.dryRun` | `false` | 观察模式：只记录 would auto send 并保留草稿通知，不实际发送。 |
 | `autoSend.minConfidence` | `high` | 最低置信度：`high` / `medium` / `low`。 |
@@ -160,7 +186,11 @@ src/node-shims.d.ts       # 最小 Node 内置模块类型声明（仓库不需�
   "draftStore": "",
   "stateDir": "",
   "qa": {
-    "docsRoot": "~/path/to/company/docs"
+    "docsRoot": "~/path/to/company/docs",
+    "domain": "内部系统",
+    "example": "",
+    "instruction": "（可选）完整模板，支持 {asker}/{source}/{question} 等占位符",
+    "promptFile": "（可选）模板文件路径，优先级见 README 说明"
   }
 }
 ```
@@ -358,6 +388,8 @@ orca plugin inspect . --json    # 看贡献项与所需权限（只读）
 npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_modules）
 ```
 
+2026-12-30（0.6.4）本机结果：`orca plugin validate . --json` ok（version 0.6.4）；`orca plugin test . --json` 76 passed / 0 failed；`orca plugin check . --json` 7 个场景 exit 0、0 issues / 0 warnings；`python3 -I bridge/test_feishu_personal.py` 38 passed（新增 QA prompt 配置/环境变量透传、默认模板通用性与占位符渲染、自定义 instruction/domain/example、promptFile 环境与 bridge-config、配置优先级测试）；`bridge/test_feishu_store.py` 26 passed；`tsc -p .` 通过。真机验证：本机 `bridge-config.json` 配 `qa.domain=公司内部系统`、`docsRoot`，安装的 `local.feishu-bridge` 0.6.4 从插件安装目录运行 `bridge/orca_qa.py`，生成的 instruction 含「公司内部系统」且不含 `teleops` 示例、占位符全部渲染；两个 event consumer 在线、个人监听扫描 40 个会话正常；同时日志可见 0.6.3 已对真实外部群草稿 `1ccd` 的 reaction 返回 `external_blocked`（未调用 user 发送）。
+
 2026-12-30（0.6.3）本机结果：`orca plugin validate . --json` ok（version 0.6.3）；`orca plugin test . --json` 75 passed / 0 failed；`orca plugin check . --json` 7 个场景 exit 0、0 issues / 0 warnings；`python3 -I bridge/test_feishu_personal.py` 34 passed（新增：external 会话标记扫描、外部草稿 autoSend=false/external_chat、外部草稿 reaction/指令不调用 user 发送并回执手动复制、旧草稿 chat-list 补查 external、非外部 reaction 仍秒发、面板/文件快照 external 字段）；`bridge/test_feishu_store.py` 26 passed；`tsc -p .` 通过。真机验证：`local.feishu-bridge` 0.6.3 重启后两个 consumer 在线、个人监听正常；`lark-cli +chat-list` 确认「小智的课题」`external=true`；已存在的 pending 草稿 `107e` / `2f9a` 已补写 `external`（true/false）；在临时副本上用真实草稿 `107e` 模拟确认发送：`evaluate_auto_send` 返回 `auto_send=false` 且含 `external_chat`，`send_draft` 返回 blocked 并置状态 `manual`/`blocked_reason=external_chat`、写 `external_blocked` 审计、未调用 user 身份发送，回执包含「这是外部群/外部会话，飞书不允许应用以你的身份发消息，请手动复制草稿回复」及草稿正文。
 
 2026-12-30（0.6.2）本机结果：`orca plugin validate . --json` ok（version 0.6.2）；`orca plugin test . --json` 74 passed / 0 failed；`orca plugin check . --json` 7 个场景 exit 0、0 issues / 0 warnings；`python3 -I bridge/test_feishu_personal.py` 27 passed（新增：插件内置 orca_qa.py 路径解析与 PATH 无 orca-qa 运行、其他租户同名账号 @ 不被当自己过滤、群短问题「teleops系统架构」走 QA/草稿、QA not relevant 记 lastSkip/recentSkips/wouldDrafts、私聊粗筛保留）；`bridge/test_feishu_store.py` 26 passed；`tsc -p .` 通过。真机验证：`local.feishu-bridge` 0.6.2 重启后 `ps eww` 显示桥子进程 `FEISHU_QA_SCRIPT=<插件安装目录>/bridge/orca_qa.py`、无 `FEISHU_ORCA_QA_COMMAND`；`lark-cli event status` 两个 consumer 在线、个人监听正常扫描 40 个会话；本机 `bridge-config.json` 已移除 `orcaQaCommand` 与 `qa.kbSearchCommand`（仅保留 `qa.docsRoot`）；在 PATH 无 `orca-qa` 下通过内置 `bridge/orca_qa.py` 实测 `teleops 的抽检包和人工质检有什么区别？` 返回 `confidence=high`，`teleops系统架构` 返回 `relevant=true / confidence=high`；`qa/config.json` 仍只有 `chat_id` / `terminal_handle`。
@@ -372,6 +404,7 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 
 ## 从旧版本升级 / 重新安装注意
 
+- 0.6.4：QA 提示词不再硬编码在 `bridge/orca_qa.py`，改为模板（默认通用，不含具体公司/系统名/示例）。可用 `bridge-config.json` 的 `qa.instruction` / `qa.promptFile` / `qa.domain` / `qa.example` 或环境变量 `FEISHU_QA_INSTRUCTION` / `FEISHU_QA_PROMPT_FILE` / `FEISHU_QA_DOMAIN` / `FEISHU_QA_EXAMPLE` 覆盖；插件 Settings 新增 `qaPrompt` / `qaPromptFile` / `qaDomain` / `qaExample` 并透传给桥/qa 脚本。模板占位符 `{asker}` `{source}` `{question}` 保持，CLI 参数 `--question/--asker/--source/--timeout/--json` 不变。本机可在 `<botHome>/feishu/bridge-config.json` 的 `qa` 段保留自己的 `docsRoot` 与 `domain`（如「公司内部系统」）而不必硬编码示例；README 新增「依赖」章节区分最小可用与完整个人助理。
 - 0.6.3：监听/建档时从 `lark-cli +chat-list` 的 `external` 字段记录来源会话是否外部；外部群/外部会话的草稿 `autoSend` 恒为 false（原因 `external_chat`），点 👍/`回复`/`发` 等确认指令不再调用 user 身份发送（避免 230027 `user_unauthorized`），改为回执「这是外部群/外部会话，飞书不允许应用以你的身份发消息，请手动复制草稿回复」并附草稿内容，草稿状态标 `manual`（重试仍返回手动复制回执）；旧草稿缺 `external` 字段时发送前会用 `+chat-list` 补查，遇到 230027 也会转为 `manual` 并记录 `external_blocked` 审计；面板草稿列表显示 `external` 标记。非外部会话保持现有 reaction/指令秒发行为。
 - 0.6.2：桥不再调用 `~/.local/bin/orca-qa` 或 `scripts/orca_qa.py`；插件把自身安装目录的 `bridge/orca_qa.py` 作为 `FEISHU_QA_SCRIPT` 传给桥（python3 调用），默认 `orcaQaCommand` 改为留空走内置脚本。`qa/config.json` 只保留 `chat_id` / `terminal_handle` 两个会话状态（由内置脚本自动创建/维护）；`kbSearchCommand` 默认留空（只查 `docsRoot` 目录，不再默认执行 `scripts/kb_search.py`）。本机升级需：同步 `bridge/feishu_bridge.py` 与 `bridge/feishu_personal.py` 到 `<botHome>/scripts/`、更新插件（会重启桥），并把 `bridge-config.json` 里的 `orcaQaCommand` / `qa.kbSearchCommand` 等外部 scripts 指向删掉（保留 `qa.docsRoot` 即可）。群里 @ 主人的短问题命中任一系统关键词即交 QA（私聊仍保留关键词+问句粗筛）；QA 返回 not relevant 时会在日志/审计/状态的 `lastSkip`、`recentSkips`、`wouldDrafts` 中记录原因并标记 `would_draft`。
 - 0.6.1：桥新增白名单/自动发送入口指令（`信任 <草稿号>`、`不信任 <草稿号|群名|chat_id>`、`白名单`、`开启自动发送`、`关闭自动发送`），草稿通知 footer 增加「回复『信任 <id>』以后这个会话可自动发高置信答案」；白名单与开关写回 `<botHome>/feishu/bridge-config.json` 的 `autoSend` 并同步状态文件。升级只需把 `bridge/feishu_bridge.py` 与 `bridge/feishu_personal.py` 复制到 `<botHome>/scripts/`（建议备份旧版）并重启插件桥。配置里允许的 `allowedChats` 仍是通用 chat_id 列表，无新个人常量。
@@ -440,10 +473,10 @@ npx --yes -p typescript tsc -p .  # 可选类型检查（仓库不提交 node_mo
 
 ## 发布到 Orca 社区目录（尚未执行）
 
-本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.6.3）。正式发布还需人工执行：
+本仓库已准备好发布的最小条件（无个人常量、MIT `LICENSE`、通用 README/模板、`orca-plugin.json` 版本 0.6.4）。正式发布还需人工执行：
 
 1. 在 GitHub 创建**公开**仓库并推送本仓库（不要把 `<botHome>`、`bridge-config.json`、`.orca/`、日志或个人配置提交进去；`.gitignore` 已忽略 `.orca/` 与 `__pycache__/`）。
-2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.6.3`（或 `v<version>`，与 `orca-plugin.json` 一致）。
+2. 给 GitHub 仓库加上 `orca-plugin` topic，并打标签 `v0.6.4`（或 `v<version>`，与 `orca-plugin.json` 一致）。
 3. 在仓库内运行 `orca plugin release-entry . --json`，验证并生成用于 `orca-catalog.json` 的 `releases` 条目（只读本地 Git，取的是已提交的 HEAD）。
 4. 向 Orca 社区 catalog 提交该 release 条目并等待审核；发布后用户可通过 `orca plugin install <publisher>.feishu-bridge` 安装（pluginKey 由 publisher 决定，本地文件夹安装仍是 `local.feishu-bridge`）。
 5. 发布说明里建议提醒：首次使用需准备 `lark-cli` 登录、Python 3、可选 `sips`、按 `templates/` 初始化 bot home 与自动化。

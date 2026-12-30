@@ -14,9 +14,13 @@
 
 配置：
   - <botHome>/qa/config.json：仅保留必要状态 chat_id / terminal_handle（由本脚本自动创建/维护）
-  - <botHome>/feishu/bridge-config.json 的 qa 段：可选 docsRoot / kbSearchCommand
+  - <botHome>/feishu/bridge-config.json 的 qa 段：可选 docsRoot / kbSearchCommand /
+    instruction / promptFile / domain / example
   - 环境变量：FEISHU_BOT_HOME / FEISHU_QA_BOT / FEISHU_QA_DOCS_ROOT /
-    FEISHU_QA_KB_SEARCH_COMMAND / ORCA_CLI_COMMAND
+    FEISHU_QA_KB_SEARCH_COMMAND / FEISHU_QA_INSTRUCTION / FEISHU_QA_PROMPT_FILE /
+    FEISHU_QA_DOMAIN / FEISHU_QA_EXAMPLE / ORCA_CLI_COMMAND
+  - 提示词模板占位符：{asker} {source} {question}（默认模板另支持 {domain} {example}
+    {example_clause} {kb_step} {docs_step}）
 """
 import argparse
 import datetime
@@ -37,11 +41,12 @@ LOG_PATH = os.path.join(QA_DIR, "log.jsonl")
 DEFAULT_CHAT_TITLE = "系统问答"
 DEFAULT_TERMINAL_TITLE = "ORCA-QA Bridge"
 
-INSTRUCTION = """你是「系统问答」值班助手，运行在 Orca 里。下面是一位同事咨询公司内部系统（功能逻辑、数据含义、设计原因或使用方式等）的问题。请只用只读方式查资料后回答：
+DEFAULT_DOMAIN = "内部系统"
+DEFAULT_INSTRUCTION = """你是「系统问答」值班助手，运行在 Orca 里。下面是一位同事咨询{domain}（功能逻辑、数据含义、设计原因或使用方式等）的问题。请只用只读方式查资料后回答：
 1) {kb_step}
 2) 查相关仓库文档与代码：{docs_step}；需要时用 `orca lark` 读飞书文档（只读）；
 3) 只输出一个 JSON 对象（不要 Markdown 代码块、不要额外文字），字段固定为：
-{{
+{
   "relevant": true,
   "answer": "简洁中文答案，先给结论，再给依据，控制在 300 字以内",
   "confidence": "high",
@@ -49,9 +54,9 @@ INSTRUCTION = """你是「系统问答」值班助手，运行在 Orca 里。下
   "evidence": ["文档/代码路径或链接"],
   "uncertain": false,
   "sensitive": false
-}}
+}
 规则：
-- relevant：是否与公司内部系统（平台/工具/功能/数据/架构/设计/使用）有关。只要是询问或提到内部系统、平台、工具、数据、架构、功能，哪怕只是像「teleops系统架构」这样的短名词短语，也填 true；只有明确是闲聊、日程、约饭、排期等与系统无关的话题才填 false。
+- relevant：是否与{domain}（平台/工具/功能/数据/架构/设计/使用）有关。只要是询问或提到{domain}、平台、工具、数据、架构、功能，{example_clause}，也填 true；只有明确是闲聊、日程、约饭、排期等与系统无关的话题才填 false。
 - confidence：依据充分且明确为 high；只有间接依据或需推断为 medium；查不到为 low。
 - evidence：列出你实际依据的文档/代码路径或链接；没有就填 []。
 - uncertain：查不到或结论不确定时填 true，并在 answer 里明确写「不确定，需要确认」。
@@ -106,6 +111,10 @@ def qa_option(key, env_names, default=""):
         camel = {
             "docs_root": "docsRoot",
             "kb_search_command": "kbSearchCommand",
+            "instruction": "instruction",
+            "prompt_file": "promptFile",
+            "domain": "domain",
+            "example": "example",
         }.get(key)
         value = bridge_qa.get(camel) if camel else None
         if isinstance(value, str) and value.strip():
@@ -131,6 +140,58 @@ def resolve_orca_binary():
     return bundled if os.path.exists(bundled) else "orca"
 
 
+def _resolve_prompt_path(value):
+    path = os.path.expanduser(str(value or "").strip())
+    if not path:
+        return ""
+    if not os.path.isabs(path):
+        path = os.path.join(HOME, path)
+    return os.path.abspath(path)
+
+
+def _read_prompt_file(value):
+    path = _resolve_prompt_path(value)
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+        return text
+    except Exception:
+        return ""
+
+
+def load_instruction_template():
+    """Resolve the instruction template: env > bridge-config > generic default."""
+    env_instruction = (os.environ.get("FEISHU_QA_INSTRUCTION") or "").strip()
+    if env_instruction:
+        return env_instruction
+    env_file = (os.environ.get("FEISHU_QA_PROMPT_FILE") or "").strip()
+    if env_file:
+        text = _read_prompt_file(env_file)
+        if text:
+            return text
+    bridge_qa = (load_json(BRIDGE_CONFIG_PATH) or {}).get("qa")
+    if isinstance(bridge_qa, dict):
+        instruction = bridge_qa.get("instruction")
+        if isinstance(instruction, str) and instruction.strip():
+            return instruction.strip()
+        prompt_file = bridge_qa.get("promptFile")
+        if isinstance(prompt_file, str) and prompt_file.strip():
+            text = _read_prompt_file(prompt_file)
+            if text:
+                return text
+    return DEFAULT_INSTRUCTION
+
+
+def render_instruction(template, values):
+    """Replace documented {placeholder} tokens without touching other literal braces."""
+    text = template or ""
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", str(value))
+    return text
+
+
 def build_instruction(question, asker, source):
     kb_command = qa_option("kb_search_command", ["FEISHU_QA_KB_SEARCH_COMMAND"], "")
     kb_step = (
@@ -146,10 +207,20 @@ def build_instruction(question, asker, source):
         )
     else:
         docs_step = "查相关仓库的 requirements/、modules/、decisions/、history/、GLOSSARY.md 以及代码/提交"
-    return INSTRUCTION.format(
-        kb_step=kb_step, docs_step=docs_step, asker=asker, source=source, question=question
-    )
-
+    domain = qa_option("domain", ["FEISHU_QA_DOMAIN"], "") or DEFAULT_DOMAIN
+    example = qa_option("example", ["FEISHU_QA_EXAMPLE"], "")
+    example_clause = f"哪怕只是像「{example}」这样的短名词短语" if example else "哪怕只是短名词短语"
+    template = load_instruction_template()
+    return render_instruction(template, {
+        "kb_step": kb_step,
+        "docs_step": docs_step,
+        "domain": domain,
+        "example": example,
+        "example_clause": example_clause,
+        "asker": asker,
+        "source": source,
+        "question": question,
+    })
 
 def normalize_confidence(value):
     low = str(value or "").strip().lower()

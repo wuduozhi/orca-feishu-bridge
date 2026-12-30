@@ -27,6 +27,10 @@ test('defaults are generic and manage the bridge by default', () => {
   assert.equal(DEFAULT_SETTINGS.watchGroups, true)
   assert.equal(DEFAULT_SETTINGS.maxChats, 20)
   assert.equal(DEFAULT_SETTINGS.orcaQaCommand, '')
+  assert.equal(DEFAULT_SETTINGS.qaPrompt, '')
+  assert.equal(DEFAULT_SETTINGS.qaPromptFile, '')
+  assert.equal(DEFAULT_SETTINGS.qaDomain, '')
+  assert.equal(DEFAULT_SETTINGS.qaExample, '')
   assert.equal(DEFAULT_SETTINGS.autoSendEnabled, false)
   assert.equal(DEFAULT_SETTINGS.autoSendDryRun, false)
   assert.equal(DEFAULT_SETTINGS.autoSendMinConfidence, 'high')
@@ -178,4 +182,31 @@ test('built-in orca_qa.py path is resolved from the plugin root and forwarded to
   // Default settings do not point at ~/.local/bin/orca-qa or any external command.
   assert.equal(env.FEISHU_ORCA_QA_COMMAND, undefined)
   assert.equal(DEFAULT_SETTINGS.orcaQaCommand, '')
+})
+
+test('QA prompt settings are forwarded to the bridge/qa script when explicitly set', () => {
+  const parsed = normalizeSettings(
+    {
+      qaPrompt: '自定义模板 {asker} {source} {question}',
+      qaPromptFile: '~/prompts/qa.md',
+      qaDomain: '内部系统',
+      qaExample: '某系统架构'
+    },
+    ['qaPrompt', 'qaPromptFile', 'qaDomain', 'qaExample']
+  )
+  assert.equal(parsed.qaPrompt, '自定义模板 {asker} {source} {question}')
+  assert.equal(parsed.qaPromptFile, '~/prompts/qa.md')
+  assert.equal(parsed.qaDomain, '内部系统')
+  assert.equal(parsed.qaExample, '某系统架构')
+  const env = buildChildEnv(parsed)
+  assert.equal(env.FEISHU_QA_INSTRUCTION, '自定义模板 {asker} {source} {question}')
+  assert.equal(env.FEISHU_QA_PROMPT_FILE, '~/prompts/qa.md')
+  assert.equal(env.FEISHU_QA_DOMAIN, '内部系统')
+  assert.equal(env.FEISHU_QA_EXAMPLE, '某系统架构')
+
+  const unset = buildChildEnv(normalizeSettings({}))
+  assert.equal(unset.FEISHU_QA_INSTRUCTION, undefined)
+  assert.equal(unset.FEISHU_QA_PROMPT_FILE, undefined)
+  assert.equal(unset.FEISHU_QA_DOMAIN, undefined)
+  assert.equal(unset.FEISHU_QA_EXAMPLE, undefined)
 })
