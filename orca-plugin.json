@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.5.3",
-  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/只读聊天记录与图片缩略图）、状态栏与命令；设置自动检测，无个人默认值。",
+  "version": "0.6.0",
+  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"
   },
@@ -129,6 +129,124 @@
         "key": "pathEnv",
         "title": "PATH（可选）",
         "description": "传给桥子进程的 PATH，需要包含 lark-cli 所在目录。留空使用当前进程 PATH 并补充 /opt/homebrew/bin 与 /usr/local/bin。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "personalWatch.enabled",
+        "title": "个人消息监听",
+        "description": "personalWatch.enabled（默认 false）：桥在后台扫描最近的真人私聊和群里 @ 主人的消息，命中公司系统问题后调用 orca-qa 生成草稿。留空/默认关闭；bridge-config.json 的 personalWatch.enabled 可作为本地默认。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "personalWatch.pollSeconds",
+        "title": "个人监听间隔（秒）",
+        "description": "personalWatch.pollSeconds（默认 60）：后台扫描间隔。",
+        "type": "number",
+        "default": 60,
+        "minimum": 5
+      },
+      {
+        "key": "personalWatch.watchP2P",
+        "title": "监听私聊",
+        "description": "personalWatch.watchP2P（默认 true）：扫描最近活跃的真人 p2p 私聊（排除 bot / agent / 自己）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "personalWatch.watchGroups",
+        "title": "监听群 @ 主人",
+        "description": "personalWatch.watchGroups（默认 true）：扫描最近活跃群里 @ 主人的消息（不包含 @所有人）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "personalWatch.maxChats",
+        "title": "每类最多扫描会话数",
+        "description": "personalWatch.maxChats（默认 20）：私聊/群各取最近活跃的前 N 个会话。",
+        "type": "number",
+        "default": 20,
+        "minimum": 1
+      },
+      {
+        "key": "orcaQaCommand",
+        "title": "orca-qa 命令",
+        "description": "orcaQaCommand（默认 ~/.local/bin/orca-qa）：把系统问题交给 Orca 值班会话的命令，需支持 --question/--asker/--source/--timeout/--json。",
+        "type": "string",
+        "default": "~/.local/bin/orca-qa"
+      },
+      {
+        "key": "autoSend.enabled",
+        "title": "autoSend 自动发送",
+        "description": "autoSend.enabled（默认 false）：只有命中全部规则（minConfidence、uncertain/sensitive=false、evidence 非空、allowedChats、denyKeywords、maxPerHour、未重复、无不确定措辞）才以主人身份自动回复。规则在桥内判定，不靠模型。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoSend.dryRun",
+        "title": "autoSend 观察模式（dryRun）",
+        "description": "autoSend.dryRun（默认 false）：只记录「would auto send」并保留草稿通知，不实际发送。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoSend.minConfidence",
+        "title": "autoSend 最低置信度",
+        "description": "autoSend.minConfidence（默认 high）：high / medium / low。",
+        "type": "string",
+        "default": "high",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "enumLabels": [
+          "high",
+          "medium",
+          "low"
+        ]
+      },
+      {
+        "key": "autoSend.allowedChats",
+        "title": "autoSend 白名单会话",
+        "description": "autoSend.allowedChats（默认空=不允许自动发）：允许自动发送的 chat_id 列表，逗号分隔（如 oc_aaa,oc_bbb）。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "autoSend.denyKeywords",
+        "title": "autoSend 拒绝关键词",
+        "description": "autoSend.denyKeywords（默认空）：问题或答案命中任一关键词（逗号分隔，大小写不敏感）就不自动发。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "autoSend.maxPerHour",
+        "title": "autoSend 每小时上限",
+        "description": "autoSend.maxPerHour（默认 5）：最近 1 小时已自动发送数量达到上限后转为草稿通知。",
+        "type": "number",
+        "default": 5,
+        "minimum": 0
+      },
+      {
+        "key": "reactionEmojis",
+        "title": "确认 reaction 表情",
+        "description": "reactionEmojis（默认 OK,THUMBSUP,DONE,CHECK_MARK,WHITE_HEAVY_CHECK_MARK）：主人在草稿通知上点这些表情即确认发送（逗号分隔）。",
+        "type": "string",
+        "default": "OK,THUMBSUP,DONE,CHECK_MARK,WHITE_HEAVY_CHECK_MARK"
+      },
+      {
+        "key": "draftStore",
+        "title": "草稿库路径",
+        "description": "draftStore（默认 <botHome>/qa/drafts.json）：草稿 JSON 路径；审计日志写在同一目录的 audit.jsonl。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "stateDir",
+        "title": "桥状态目录",
+        "description": "stateDir（默认 <botHome>/logs）：个人监听状态、游标与消费者状态文件目录。",
         "type": "string",
         "default": ""
       }

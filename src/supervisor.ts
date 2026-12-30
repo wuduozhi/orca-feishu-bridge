@@ -203,7 +203,11 @@ export class BridgeSupervisor {
     this.settings = next
     await this.exclusive(async () => {
       if (this.stopped) return
-      if (previous.botHome !== next.botHome && this.child) {
+      const envChanged =
+        previous.botHome !== next.botHome ||
+        JSON.stringify(buildChildEnv(previous)) !== JSON.stringify(buildChildEnv(next))
+      if (envChanged && this.child) {
+        // The bridge reads its settings from the child environment, so restart it to apply changes.
         await this.stopChild()
       }
       await this.reconcile()

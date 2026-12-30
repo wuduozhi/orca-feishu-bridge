@@ -514,3 +514,43 @@ test('emits status changes without spamming on identical updates', async () => {
     await supervisor.stop()
   }
 })
+
+test('setConfig restarts the child when child-env settings change', async () => {
+  const harness = makeHarness()
+  const supervisor = new BridgeSupervisor({
+    settings: settings({ manageBridge: true }),
+    deps: harness.deps
+  })
+  try {
+    await supervisor.start()
+    await waitFor(() => supervisor.status().state === 'running')
+    assert.equal(harness.spawned.length, 1)
+
+    // Explicit personal settings change the child env -> restart so the bridge picks them up.
+    await supervisor.setConfig(
+      settings({
+        manageBridge: true,
+        personalWatchEnabled: true,
+        explicitKeys: ['personalWatch.enabled']
+      })
+    )
+    await waitFor(() => harness.spawned.length === 2)
+    await waitFor(() => supervisor.status().state === 'running')
+    assert.deepEqual(harness.spawned[0].signals, ['SIGTERM'])
+    assert.equal(harness.spawnOptions[1].env.FEISHU_PERSONAL_WATCH_ENABLED, '1')
+
+    // A supervisor-only setting (launchdLabel) does not restart the child.
+    await supervisor.setConfig(
+      settings({
+        manageBridge: true,
+        launchdLabel: 'com.example.test',
+        personalWatchEnabled: true,
+        explicitKeys: ['personalWatch.enabled']
+      })
+    )
+    await sleep(40)
+    assert.equal(harness.spawned.length, 2)
+  } finally {
+    await supervisor.stop()
+  }
+})

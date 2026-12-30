@@ -1,6 +1,7 @@
 import type {
   BridgeChatView,
   BridgeExit,
+  BridgePersonalView,
   BridgeRuntimeState,
   BridgeSettingsResolution,
   BridgeSnapshot
@@ -25,6 +26,7 @@ export interface SnapshotOptions {
   automationId?: string
   resolution?: Partial<BridgeSettingsResolution>
   chat?: Partial<BridgeChatView>
+  personal?: Partial<BridgePersonalView>
 }
 
 export const FIXTURE_NOW = 1_797_687_000_000 // 2026-12-19 21:30:00 +08:00
@@ -134,6 +136,21 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
       orcaCliCommand: 'orca',
       homeDir: '/Users/example',
       pathEnv: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+      personalWatchEnabled: true,
+      pollSeconds: 60,
+      watchP2P: true,
+      watchGroups: true,
+      maxChats: 20,
+      orcaQaCommand: '~/.local/bin/orca-qa',
+      autoSendEnabled: true,
+      autoSendDryRun: true,
+      autoSendMinConfidence: 'high',
+      autoSendAllowedChats: 'oc_allowed_chat',
+      autoSendDenyKeywords: '生产变更,删除数据',
+      autoSendMaxPerHour: 5,
+      reactionEmojis: 'OK,THUMBSUP,DONE,CHECK_MARK,WHITE_HEAVY_CHECK_MARK',
+      draftStore: '',
+      stateDir: '',
       scriptPath: botHome ? `${botHome}/scripts/feishu_bridge.py` : '',
       resolution
     },
@@ -194,6 +211,146 @@ export function makeSnapshot(options: SnapshotOptions = {}): BridgeSnapshot {
       messages: DEFAULT_CHAT_MESSAGES,
       error: null,
       ...options.chat
+    },
+    personal: makePersonalFixture(botHome, now, options.personal)
+  }
+}
+
+export function makePersonalFixture(
+  botHome: string,
+  now: number = FIXTURE_NOW,
+  overrides: Partial<BridgePersonalView> = {}
+): BridgePersonalView {
+  const base: BridgePersonalView = {
+    watch: {
+      enabled: true,
+      stateFile: `${botHome}/logs/feishu-personal-watch.json`,
+      cursorFile: `${botHome}/logs/feishu-personal-watch.json`,
+      initialized: true,
+      watermark: '2026-12-19 20:55',
+      lastScanAt: '2026-12-19T21:29:00',
+      lastScanMs: now - 60_000,
+      scannedChats: 12,
+      newMessages: 1,
+      skipped: 2,
+      draftsCreated: 1,
+      autoSent: 0,
+      lastError: null
+    },
+    consumers: [
+      {
+        name: 'receive',
+        eventKey: 'im.message.receive_v1',
+        state: 'online',
+        online: true,
+        pid: 11111,
+        startedAt: '2026-12-19T21:00:00',
+        heartbeatAt: now - 5000,
+        lastError: null
+      },
+      {
+        name: 'reaction',
+        eventKey: 'im.message.reaction.created_v1',
+        state: 'online',
+        online: true,
+        pid: 11112,
+        startedAt: '2026-12-19T21:00:00',
+        heartbeatAt: now - 5000,
+        lastError: null
+      }
+    ],
+    drafts: {
+      path: `${botHome}/qa/drafts.json`,
+      exists: true,
+      total: 1,
+      pendingCount: 1,
+      pending: [
+        {
+          id: 'a1b2',
+          chatType: 'p2p',
+          chatId: 'oc_example_dm',
+          chatName: '示例同事',
+          sender: '示例同事',
+          question: '抽检包和人工质检有什么区别？',
+          answer: '人工质检逐条领取；抽检按包批量复核。',
+          status: 'pending',
+          source: '私聊',
+          createdAt: '2026-12-19T21:28:00',
+          sentAt: null,
+          confidence: 'high',
+          confidenceReason: '有明确文档依据',
+          evidence: ['teleops-system-overview.md'],
+          uncertain: false,
+          sensitive: false,
+          autoSent: false,
+          wouldAutoSend: true,
+          dryRun: true,
+          decisionReasons: [],
+          notifyMessageId: 'om_notify_1'
+        }
+      ],
+      recent: [
+        {
+          id: 'a1b2',
+          chatType: 'p2p',
+          chatId: 'oc_example_dm',
+          chatName: '示例同事',
+          sender: '示例同事',
+          question: '抽检包和人工质检有什么区别？',
+          answer: '人工质检逐条领取；抽检按包批量复核。',
+          status: 'pending',
+          source: '私聊',
+          createdAt: '2026-12-19T21:28:00',
+          sentAt: null,
+          confidence: 'high',
+          confidenceReason: '有明确文档依据',
+          evidence: ['teleops-system-overview.md'],
+          uncertain: false,
+          sensitive: false,
+          autoSent: false,
+          wouldAutoSend: true,
+          dryRun: true,
+          decisionReasons: [],
+          notifyMessageId: 'om_notify_1'
+        }
+      ],
+      error: null
+    },
+    autoSend: {
+      enabled: true,
+      dryRun: true,
+      minConfidence: 'high',
+      allowedChats: ['oc_allowed_chat'],
+      denyKeywords: ['生产变更', '删除数据'],
+      maxPerHour: 5,
+      sentLastHour: 0,
+      remaining: 5
+    },
+    audit: {
+      path: `${botHome}/qa/audit.jsonl`,
+      exists: true,
+      size: 512,
+      mtimeMs: now - 1000,
+      tail: '{"event":"draft_created","id":"a1b2","auto_sent":false,"confidence":"high"}',
+      error: null
+    },
+    errors: {
+      path: `${botHome}/logs/feishu-bridge.log`,
+      exists: true,
+      size: 256,
+      mtimeMs: now - 2000,
+      tail: '',
+      error: null
+    },
+    state: {
+      path: `${botHome}/logs/feishu-personal-state.json`,
+      exists: true,
+      updatedAt: '2026-12-19T21:29:00',
+      heartbeatMs: now - 5000,
+      heartbeatAgeSeconds: 5,
+      stale: false,
+      error: null
     }
   }
+  return { ...base, ...overrides }
 }

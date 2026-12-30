@@ -1,6 +1,6 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { CHAT_REFRESH_MS, createChatImageCache, emptyChatView, fetchChatView, resolveChatImages, type ChatImageCache } from './chat'
-import { readBotFiles, readFileSignature } from './files'
+import { readBotFiles, readFileSignature, readPersonal } from './files'
 import type {
   BridgeChatView,
   BridgeExit,
@@ -9,13 +9,19 @@ import type {
   RestartResult
 } from './protocol'
 import { resolutionFromSettings, resolveSettings, type ResolutionStorage } from './resolve'
-import { normalizeSettings, scriptPathFor, type BridgeSettings } from './settings'
+import {
+  changedPersonalSettingKeys,
+  normalizeSettings,
+  scriptPathFor,
+  type BridgeSettings
+} from './settings'
 import { BridgeSupervisor, type RestartOutcome, type RuntimeStatus } from './supervisor'
 import { createRealDeps } from './system'
 
 const STATUS_BAR_ID = 'bridge-status'
 const FILE_POLL_MS = 2000
 const BROADCAST_DEBOUNCE_MS = 30
+const EXPLICIT_SETTINGS_STORAGE_KEY = 'explicitSettingsKeys'
 
 type BarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
@@ -41,6 +47,7 @@ interface WorkerContext {
   chat: BridgeChatView
   chatImageCache: ChatImageCache
   chatInflight: Promise<BridgeChatView> | null
+  pendingDrafts: number
   ready: boolean
   stopped: boolean
 }
@@ -78,7 +85,8 @@ function statsKey(stats: PersistedStats): string {
 
 function barView(
   settings: BridgeSettings,
-  status: RuntimeStatus
+  status: RuntimeStatus,
+  pendingDrafts: number
 ): { key: string; text: string; tone: BarTone; tooltip: string } {
   const pid = status.pid
   const restarts = `重启 ${status.restarts} 次`
@@ -90,9 +98,9 @@ function barView(
   let tooltip = '飞书桥'
 
   if (status.state === 'running') {
-    text = '飞书: 在线'
+    text = `飞书: 在线｜草稿 ${pendingDrafts}`
     tone = 'success'
-    tooltip = `飞书桥运行中${pid !== null ? ` (pid ${pid})` : ''} · ${restarts}`
+    tooltip = `飞书桥运行中${pid !== null ? ` (pid ${pid})` : ''} · 草稿 ${pendingDrafts} 条待发 · ${restarts}`
   } else if (status.state === 'blocked') {
     text = status.blockedReason === 'config' ? '飞书: 未配置' : '飞书: 冲突'
     tone = 'warning'
@@ -201,6 +209,24 @@ export function formatStatusText(snap: BridgeSnapshot): string {
   } else {
     lines.push('聊天记录: 尚未刷新')
   }
+  const personal = snap.personal
+  lines.push(
+    `个人监听: ${personal.watch.enabled ? '开启' : '关闭'} · 游标 ${personal.watch.watermark ?? '—'} · ` +
+      `上次扫描 ${personal.watch.lastScanAt ?? '—'} · 新建草稿 ${personal.watch.draftsCreated} · 自动发 ${personal.watch.autoSent}`
+  )
+  lines.push(
+    `事件消费者: ${personal.consumers.map((c) => `${c.name} ${c.online ? '在线' : '离线'}`).join(' · ')}`
+  )
+  lines.push(
+    `草稿: 待发 ${personal.drafts.pendingCount} / 共 ${personal.drafts.total}` +
+      (personal.drafts.path ? ` (${personal.drafts.path})` : '')
+  )
+  lines.push(
+    `autoSend: ${personal.autoSend.enabled ? '开启' : '关闭'}` +
+      (personal.autoSend.dryRun ? ' (dryRun)' : '') +
+      ` · 最低置信 ${personal.autoSend.minConfidence} · 白名单 ${personal.autoSend.allowedChats.length} 个` +
+      ` · 本小时已发 ${personal.autoSend.sentLastHour}/${personal.autoSend.maxPerHour}`
+  )
   return lines.join('\n')
 }
 
@@ -236,6 +262,21 @@ export async function buildSnapshot(
       orcaCliCommand: settings.orcaCliCommand,
       homeDir: settings.homeDir,
       pathEnv: settings.pathEnv,
+      personalWatchEnabled: settings.personalWatchEnabled,
+      pollSeconds: settings.pollSeconds,
+      watchP2P: settings.watchP2P,
+      watchGroups: settings.watchGroups,
+      maxChats: settings.maxChats,
+      orcaQaCommand: settings.orcaQaCommand,
+      autoSendEnabled: settings.autoSendEnabled,
+      autoSendDryRun: settings.autoSendDryRun,
+      autoSendMinConfidence: settings.autoSendMinConfidence,
+      autoSendAllowedChats: settings.autoSendAllowedChats,
+      autoSendDenyKeywords: settings.autoSendDenyKeywords,
+      autoSendMaxPerHour: settings.autoSendMaxPerHour,
+      reactionEmojis: settings.reactionEmojis,
+      draftStore: settings.draftStore,
+      stateDir: settings.stateDir,
       scriptPath: scriptPathFor(settings.botHome),
       resolution: resolution ?? resolutionFromSettings(settings)
     },
@@ -259,7 +300,8 @@ export async function buildSnapshot(
     log: files.log,
     sweep: files.sweep,
     topics: files.topics,
-    chat: chat ?? emptyChatView(settings.ownerChatId)
+    chat: chat ?? emptyChatView(settings.ownerChatId),
+    personal: files.personal
   }
 }
 
@@ -318,7 +360,12 @@ function refreshChat(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<BridgeCha
 async function updateStatusBar(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<void> {
   const status = ctx.supervisor.status()
   ctx.status = status
-  const view = barView(ctx.settings, status)
+  try {
+    ctx.pendingDrafts = (await readPersonal(ctx.settings, Date.now())).drafts.pendingCount
+  } catch {
+    // Keep the last known count when files cannot be read.
+  }
+  const view = barView(ctx.settings, status, ctx.pendingDrafts)
   if (view.key === ctx.lastBarKey) return
   ctx.lastBarKey = view.key
   try {
@@ -356,8 +403,21 @@ function persistStats(orca: OrcaWorkerApi, ctx: WorkerContext): void {
 async function handleSettingsChange(orca: OrcaWorkerApi, ctx: WorkerContext): Promise<void> {
   if (ctx.stopped || !ctx.ready) return
   try {
-    const rawNext = normalizeSettings(await orca.settings.get())
+    const input = await orca.settings.get()
+    const withOldExplicit = normalizeSettings(input, ctx.rawSettings.explicitKeys)
+    const changedKeys = changedPersonalSettingKeys(ctx.rawSettings, withOldExplicit)
+    const explicitKeys = changedKeys.length
+      ? Array.from(new Set([...ctx.rawSettings.explicitKeys, ...changedKeys])).sort()
+      : ctx.rawSettings.explicitKeys
+    const rawNext = normalizeSettings(input, explicitKeys)
     if (JSON.stringify(rawNext) === JSON.stringify(ctx.rawSettings)) return
+    if (explicitKeys !== ctx.rawSettings.explicitKeys) {
+      try {
+        await orca.storage.set(EXPLICIT_SETTINGS_STORAGE_KEY, explicitKeys)
+      } catch (err) {
+        orca.log(`persist explicit settings failed: ${errorMessage(err)}`)
+      }
+    }
     ctx.rawSettings = rawNext
     const resolved = await resolveSettings(rawNext, { env: process.env, storage: resolutionStorage(orca) })
     if (ctx.stopped) return
@@ -394,7 +454,16 @@ async function handleSettingsChange(orca: OrcaWorkerApi, ctx: WorkerContext): Pr
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const rawSettings = normalizeSettings(await orca.settings.get())
+  let explicitKeys: string[] = []
+  try {
+    const storedExplicit = await orca.storage.get(EXPLICIT_SETTINGS_STORAGE_KEY)
+    if (Array.isArray(storedExplicit)) {
+      explicitKeys = storedExplicit.filter((key): key is string => typeof key === 'string')
+    }
+  } catch (err) {
+    orca.log(`read explicit settings failed: ${errorMessage(err)}`)
+  }
+  const rawSettings = normalizeSettings(await orca.settings.get(), explicitKeys)
   const storage = resolutionStorage(orca)
   const resolved = await resolveSettings(rawSettings, { env: process.env, storage })
   const settings = resolved.settings
@@ -444,6 +513,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     chat: emptyChatView(settings.ownerChatId),
     chatImageCache: createChatImageCache(),
     chatInflight: null,
+    pendingDrafts: 0,
     ready: false,
     stopped: false
   }
@@ -496,6 +566,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (current.stopped || signature === current.lastSignature) return
         current.lastSignature = signature
         scheduleBroadcast(orca, current)
+        void updateStatusBar(orca, current)
       })
       .catch(() => {})
   }, FILE_POLL_MS)

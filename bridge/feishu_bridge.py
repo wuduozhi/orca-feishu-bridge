@@ -26,6 +26,22 @@ import sys
 import threading
 import time
 
+# `python3 -I` drops the script directory from sys.path, so add it before importing siblings.
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from feishu_personal import (  # noqa: E402
+    AuditLog,
+    DraftStore,
+    StateStore,
+    build_config,
+    handle_bot_command,
+    handle_reaction_event,
+    now_ms,
+    watch_loop,
+)
+
 HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = os.path.join(HOME, "logs", "feishu-bridge.log")
 STATE = os.path.join(HOME, "logs", "feishu-bridge-seen.json")
@@ -57,11 +73,17 @@ DEBOUNCE_SECONDS = float(os.environ.get("FEISHU_DEBOUNCE_SECONDS", "8"))
 STICKY_SECONDS = float(os.environ.get("FEISHU_STICKY_SECONDS", "300"))
 
 EVENT_KEY = "im.message.receive_v1"
+REACTION_EVENT_KEY = "im.message.reaction.created_v1"
 # Fallback sweep: catches messages the long connection missed while it was
 # disconnected (Feishu does not replay events for a dropped WS connection).
 OWNER_CHAT_ID = (os.environ.get("FEISHU_OWNER_CHAT_ID") or str(CONFIG.get("ownerChatId") or "")).strip()
 SWEEP_SECONDS = float(os.environ.get("FEISHU_SWEEP_SECONDS", "20"))
 SWEEP_STATE = os.path.join(HOME, "logs", "feishu-bridge-sweep.json")
+
+PERSONAL_CONFIG = build_config(HOME, os.environ, CONFIG, OWNER_OPEN_ID, OWNER_CHAT_ID)
+PERSONAL_STATE = StateStore(PERSONAL_CONFIG["state_file"])
+PERSONAL_STORE = DraftStore(PERSONAL_CONFIG["draft_store"])
+PERSONAL_AUDIT = AuditLog(PERSONAL_CONFIG["audit_log"])
 
 
 def log(msg):
@@ -69,6 +91,14 @@ def log(msg):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(f"{stamp} {msg}\n")
+
+
+def record_error(msg):
+    log(msg)
+    try:
+        PERSONAL_STATE.record_error(msg)
+    except Exception:
+        pass
 
 
 def load_seen():
@@ -422,6 +452,19 @@ def forward(evt, seen):
         return
     msg_type = evt.get("message_type")
     text = message_text(msg_type, evt.get("content"))
+    if msg_type == "text" and text:
+        # Owner commands for drafts are handled here and never reach the sorter queue.
+        try:
+            if handle_bot_command(
+                PERSONAL_CONFIG, PERSONAL_STORE, PERSONAL_AUDIT, text,
+                evt.get("chat_id") or OWNER_CHAT_ID, msg_id,
+            ):
+                seen.add(msg_id)
+                save_seen(seen)
+                log(f"handled owner command {msg_id}")
+                return
+        except Exception as exc:
+            record_error(f"owner command failed {msg_id}: {exc}")
     if not text and msg_type == "merge_forward":
         text = mget_text(msg_id)
     if not text and msg_type == "post":
@@ -508,6 +551,18 @@ def sweep_once(seen):
             text = mget_any_text(mid) or content
         if not text:
             text = f"（收到一条 {mtype} 类型的消息，请改用文字发送）"
+        if mtype == "text":
+            try:
+                if handle_bot_command(
+                    PERSONAL_CONFIG, PERSONAL_STORE, PERSONAL_AUDIT, text,
+                    m.get("chat_id") or OWNER_CHAT_ID, mid,
+                ):
+                    seen.add(mid)
+                    save_seen(seen)
+                    log(f"sweep handled owner command {mid}")
+                    continue
+            except Exception as exc:
+                record_error(f"sweep owner command failed {mid}: {exc}")
         log(f"sweep caught missed message {mid} ({mtype}, {ct})")
         if enqueue(mid, text, m.get("chat_id") or OWNER_CHAT_ID, "p2p", {}, seen):
             caught += 1
@@ -536,7 +591,81 @@ def sweep_loop(seen):
         try:
             sweep_once(seen)
         except Exception as exc:
-            log(f"sweep error: {exc}")
+            record_error(f"sweep error: {exc}")
+
+
+def consumer_loop(name, event_key, handler, seen):
+    """Keep one `lark-cli event consume` subprocess alive; update the panel state file."""
+    while True:
+        PERSONAL_STATE.set_consumer(name, "starting", None, event_key=event_key)
+        try:
+            proc = subprocess.Popen(
+                ["lark-cli", "event", "consume", event_key, "--as", "bot"],
+                stdin=subprocess.PIPE,  # an open stdin keeps the consumer alive
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            )
+            log(f"consumer started {event_key} pid={proc.pid}")
+            PERSONAL_STATE.set_consumer(name, "online", proc.pid, event_key=event_key)
+            for line in proc.stdout:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    continue
+                try:
+                    handler(evt, seen)
+                except Exception as exc:
+                    log(f"consumer {event_key} handler error: {exc}")
+                    record_error(f"consumer {event_key} handler error: {exc}")
+            err = proc.stderr.read()[-400:] if proc.stderr else ""
+            log(f"consumer exited {event_key} rc={proc.wait()} {err}")
+            PERSONAL_STATE.set_consumer(
+                name, "offline", None, last_error=err.strip()[:200], event_key=event_key
+            )
+        except Exception as exc:
+            log(f"consumer {event_key} crashed: {exc}")
+            record_error(f"consumer {event_key} crashed: {exc}")
+            PERSONAL_STATE.set_consumer(
+                name, "offline", None, last_error=str(exc)[:200], event_key=event_key
+            )
+        time.sleep(5)
+
+
+def receive_handler(evt, seen):
+    forward(evt, seen)
+
+
+def reaction_handler(evt, seen):
+    try:
+        result = handle_reaction_event(PERSONAL_CONFIG, PERSONAL_STORE, PERSONAL_AUDIT, evt, log=log)
+        if result.get("action") not in ("ignored", None):
+            log(f"reaction event handled: {result}")
+    except Exception as exc:
+        record_error(f"reaction event failed: {exc}")
+
+
+def personal_watch_thread():
+    try:
+        watch_loop(PERSONAL_CONFIG, PERSONAL_STORE, PERSONAL_STATE, PERSONAL_AUDIT, log=log)
+    except Exception as exc:
+        record_error(f"personal watch loop crashed: {exc}")
+
+
+def heartbeat_loop():
+    while True:
+        time.sleep(10)
+        try:
+            def heartbeat(doc):
+                consumers = doc.setdefault("consumers", {})
+                for entry in consumers.values():
+                    if isinstance(entry, dict) and entry.get("state") == "online":
+                        entry["heartbeatAt"] = now_ms()
+
+            PERSONAL_STATE.update(heartbeat)
+        except Exception:
+            pass
 
 
 def main():
@@ -546,29 +675,22 @@ def main():
         log("no FEISHU_OWNER_OPEN_ID or bridge-config.json ownerOpenId; incoming messages will be skipped")
     if not OWNER_CHAT_ID:
         log("no FEISHU_OWNER_CHAT_ID or bridge-config.json ownerChatId; sweep disabled")
+    log(
+        "personal config: "
+        f"watch={PERSONAL_CONFIG['personal_watch']['enabled']} "
+        f"poll={PERSONAL_CONFIG['personal_watch']['poll_seconds']}s "
+        f"autoSend={PERSONAL_CONFIG['auto_send']['enabled']} "
+        f"dryRun={PERSONAL_CONFIG['auto_send']['dry_run']} "
+        f"drafts={PERSONAL_CONFIG['draft_store']}"
+    )
     threading.Thread(target=sweep_loop, args=(seen,), daemon=True).start()
-    while True:
-        try:
-            proc = subprocess.Popen(
-                ["lark-cli", "event", "consume", EVENT_KEY, "--as", "bot"],
-                stdin=subprocess.PIPE,  # an open stdin keeps the consumer alive
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-            )
-            log(f"consumer started pid={proc.pid}")
-            for line in proc.stdout:
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    evt = json.loads(line)
-                except Exception:
-                    continue
-                forward(evt, seen)
-            err = proc.stderr.read()[-400:] if proc.stderr else ""
-            log(f"consumer exited rc={proc.wait()} {err}")
-        except Exception as exc:
-            log(f"consumer crashed: {exc}")
-        time.sleep(5)
+    threading.Thread(target=personal_watch_thread, daemon=True).start()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    threading.Thread(
+        target=consumer_loop, args=("reaction", REACTION_EVENT_KEY, reaction_handler, seen), daemon=True
+    ).start()
+    # Receive runs in the foreground thread; it reconnects on its own.
+    consumer_loop("receive", EVENT_KEY, receive_handler, seen)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,21 @@ export interface BridgeSettingsView {
   orcaCliCommand: string
   homeDir: string
   pathEnv: string
+  personalWatchEnabled: boolean
+  pollSeconds: number
+  watchP2P: boolean
+  watchGroups: boolean
+  maxChats: number
+  orcaQaCommand: string
+  autoSendEnabled: boolean
+  autoSendDryRun: boolean
+  autoSendMinConfidence: string
+  autoSendAllowedChats: string
+  autoSendDenyKeywords: string
+  autoSendMaxPerHour: number
+  reactionEmojis: string
+  draftStore: string
+  stateDir: string
   /** Absolute path of the Python script the supervisor runs ('' when botHome is unset). */
   scriptPath: string
   /** Sources and errors of resolved/auto-detected settings. */
@@ -146,6 +161,102 @@ export interface BridgeChatView {
   error: string | null
 }
 
+export interface BridgeConsumerView {
+  name: string
+  eventKey: string
+  /** Last state written by the bridge: online / starting / offline. */
+  state: string
+  /** True only when state is online and the bridge heartbeat is fresh. */
+  online: boolean
+  pid: number | null
+  startedAt: string | null
+  heartbeatAt: number | null
+  lastError: string | null
+}
+
+export interface BridgePersonalWatchView {
+  enabled: boolean
+  stateFile: string
+  cursorFile: string
+  initialized: boolean
+  watermark: string | null
+  lastScanAt: string | null
+  lastScanMs: number | null
+  scannedChats: number
+  newMessages: number
+  skipped: number
+  draftsCreated: number
+  autoSent: number
+  lastError: string | null
+}
+
+export interface BridgeDraftView {
+  id: string
+  chatType: string
+  chatId: string
+  chatName: string
+  sender: string
+  question: string
+  answer: string
+  status: string
+  source: string
+  createdAt: string
+  sentAt: string | null
+  confidence: string
+  confidenceReason: string
+  evidence: string[]
+  uncertain: boolean
+  sensitive: boolean
+  autoSent: boolean
+  wouldAutoSend: boolean
+  dryRun: boolean
+  decisionReasons: string[]
+  notifyMessageId: string | null
+}
+
+export interface BridgeDraftsView {
+  path: string
+  exists: boolean
+  total: number
+  pendingCount: number
+  /** Pending drafts, newest first. */
+  pending: BridgeDraftView[]
+  /** Most recent drafts of any status, newest first. */
+  recent: BridgeDraftView[]
+  error: string | null
+}
+
+export interface BridgeAutoSendStateView {
+  enabled: boolean
+  dryRun: boolean
+  minConfidence: string
+  allowedChats: string[]
+  denyKeywords: string[]
+  maxPerHour: number
+  sentLastHour: number
+  remaining: number
+}
+
+export interface BridgePersonalStateView {
+  path: string
+  exists: boolean
+  updatedAt: string | null
+  heartbeatMs: number | null
+  heartbeatAgeSeconds: number | null
+  stale: boolean
+  error: string | null
+}
+
+export interface BridgePersonalView {
+  watch: BridgePersonalWatchView
+  consumers: BridgeConsumerView[]
+  drafts: BridgeDraftsView
+  autoSend: BridgeAutoSendStateView
+  audit: BridgeLogView
+  errors: BridgeLogView
+  state: BridgePersonalStateView
+}
+
 export interface BridgeSnapshot {
   now: number
   settings: BridgeSettingsView
@@ -162,6 +273,7 @@ export interface BridgeSnapshot {
   sweep: BridgeSweepView
   topics: BridgeTopicsView
   chat: BridgeChatView
+  personal: BridgePersonalView
 }
 
 export interface RestartResult {

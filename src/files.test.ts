@@ -5,8 +5,10 @@ import { assert, test } from 'orca/testing'
 import {
   botFilePaths,
   readBotFiles,
+  readErrorLog,
   readFileSignature,
   readLogTail,
+  readPersonal,
   readSweepState,
   readTopics
 } from './files'
@@ -170,6 +172,132 @@ test('readBotFiles and readFileSignature use botHome paths', async () => {
     await fs.appendFile(paths.log, 'again\n', 'utf8')
     const sig2 = await readFileSignature(settings)
     assert.notEqual(sig1, sig2)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readPersonal reads state, consumers, drafts, audit and error log tail', async () => {
+  const dir = await makeTempHome()
+  try {
+    const settings: BridgeSettings = {
+      ...DEFAULT_SETTINGS,
+      botHome: dir,
+      personalWatchEnabled: true,
+      autoSendEnabled: true,
+      autoSendDryRun: true,
+      autoSendAllowedChats: 'oc_a,oc_b',
+      autoSendDenyKeywords: '敏感'
+    }
+    const paths = botFilePaths(settings)
+    assert.equal(paths.personalState, path.join(dir, 'logs', 'feishu-personal-state.json'))
+    assert.equal(paths.drafts, path.join(dir, 'qa', 'drafts.json'))
+    assert.equal(paths.audit, path.join(dir, 'qa', 'audit.jsonl'))
+    await fs.mkdir(path.join(dir, 'logs'), { recursive: true })
+    await fs.mkdir(path.join(dir, 'qa'), { recursive: true })
+    const now = Date.parse('2026-12-30T10:00:00')
+    await fs.writeFile(
+      paths.personalState,
+      JSON.stringify({
+        updatedAt: '2026-12-30T10:00:00',
+        heartbeatAt: now - 5000,
+        personalWatch: {
+          enabled: true,
+          watermark: '2026-12-30 09:59',
+          lastScanAt: '2026-12-30T10:00:00',
+          lastScanMs: now - 5000,
+          scannedChats: 7,
+          newMessages: 1,
+          skipped: 2,
+          draftsCreated: 1,
+          autoSent: 1,
+          lastError: null
+        },
+        consumers: {
+          receive: { state: 'online', pid: 111, eventKey: 'im.message.receive_v1', startedAt: '2026-12-30T09:00:00', heartbeatAt: now - 4000 },
+          reaction: { state: 'offline', pid: null, eventKey: 'im.message.reaction.created_v1', lastError: 'rc=1' }
+        },
+        autoSend: {
+          enabled: true, dryRun: true, minConfidence: 'high',
+          allowedChats: ['oc_a'], denyKeywords: ['敏感'], maxPerHour: 2
+        }
+      }),
+      'utf8'
+    )
+    await fs.writeFile(
+      paths.drafts,
+      JSON.stringify({
+        drafts: [
+          {
+            id: 'a1b2', chat_type: 'p2p', chat_id: 'oc_a', chat_name: '同事', sender: '同事',
+            question: '问题1？', answer: '答1', status: 'pending', created_at: '2026-12-30T09:50:00',
+            confidence: 'high', evidence: ['doc.md'], uncertain: false, sensitive: false,
+            auto_sent: false, would_auto_send: true, notify_message_id: 'om_n1'
+          },
+          {
+            id: 'c3d4', chat_type: 'group', chat_id: 'oc_g', chat_name: '群', sender: '成员',
+            question: '问题2？', answer: '答2', status: 'sent', created_at: '2026-12-30T09:40:00',
+            sent_at: '2026-12-30T09:50:00',
+            confidence: 'high', evidence: ['doc2.md'], auto_sent: true
+          }
+        ]
+      }),
+      'utf8'
+    )
+    await fs.writeFile(
+      paths.audit,
+      '{"event":"auto_sent","id":"c3d4","auto_sent":true,"confidence":"high","evidence":["doc2.md"]}\n',
+      'utf8'
+    )
+    await fs.writeFile(
+      paths.log,
+      '2026-12-30 09:00:00 bridge starting\n2026-12-30 09:01:00 sweep error: timeout\n2026-12-30 09:02:00 queued om_1\n',
+      'utf8'
+    )
+
+    const view = await readPersonal(settings, now)
+    assert.equal(view.state.exists, true)
+    assert.equal(view.state.stale, false)
+    assert.equal(view.watch.enabled, true)
+    assert.equal(view.watch.watermark, '2026-12-30 09:59')
+    assert.equal(view.watch.scannedChats, 7)
+    const receive = view.consumers.find((c) => c.name === 'receive')
+    const reaction = view.consumers.find((c) => c.name === 'reaction')
+    assert.ok(receive && reaction)
+    assert.equal(receive.online, true)
+    assert.equal(receive.pid, 111)
+    assert.equal(reaction.online, false)
+    assert.equal(reaction.lastError, 'rc=1')
+    assert.equal(view.drafts.pendingCount, 1)
+    assert.equal(view.drafts.total, 2)
+    assert.equal(view.drafts.pending[0].id, 'a1b2')
+    assert.equal(view.drafts.recent[0].status, 'pending')
+    assert.equal(view.drafts.recent[1].autoSent, true)
+    assert.equal(view.autoSend.enabled, true)
+    assert.equal(view.autoSend.dryRun, true)
+    assert.deepEqual(view.autoSend.allowedChats, ['oc_a'])
+    assert.equal(view.autoSend.maxPerHour, 2)
+    assert.equal(view.autoSend.sentLastHour, 1)
+    assert.equal(view.autoSend.remaining, 1)
+    assert.ok(view.audit.tail.includes('auto_sent'))
+    assert.ok(view.errors.tail.includes('sweep error'))
+    assert.ok(!view.errors.tail.includes('queued om_1'))
+
+    // Heartbeat older than 60s marks state stale and consumers offline.
+    await fs.writeFile(
+      paths.personalState,
+      JSON.stringify({
+        heartbeatAt: now - 120_000,
+        consumers: { receive: { state: 'online', pid: 111 } }
+      }),
+      'utf8'
+    )
+    const stale = await readPersonal(settings, now)
+    assert.equal(stale.state.stale, true)
+    assert.equal(stale.consumers.find((c) => c.name === 'receive')?.online, false)
+
+    const errorTail = await readErrorLog(paths.log)
+    assert.ok(errorTail.tail.includes('sweep error'))
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
   }

@@ -400,3 +400,59 @@ test('shows resolved setting sources and the unconfigured botHome state', async 
   assert.deepEqual(missingView.refusals, [])
   await missingView.unmount()
 })
+
+test('shows personal watch, consumers, drafts, autoSend, audit and error log sections', async () => {
+  const base = makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
+  const host = mockHost({
+    requests: {
+      'bridge.status': () =>
+        makeSnapshot({
+          state: 'running',
+          manageBridge: true,
+          pid: 12345,
+          personal: {
+            ...base.personal,
+            errors: {
+              ...base.personal.errors,
+              tail: '2026-12-30 09:01:00 sweep error: timeout'
+            }
+          }
+        })
+    }
+  })
+  const view = await mount(panel, { host })
+  const tree = dump(view)
+  assert.ok(tree.includes('事件消费者（receive / reaction）'))
+  assert.ok(tree.includes('2/2 在线 · receive 在线 · reaction 在线'))
+  assert.ok(tree.includes('个人监听与草稿'))
+  assert.ok(tree.includes('监听开启'))
+  assert.equal(collapsibleOpen(view, '个人监听与草稿'), false)
+  assert.equal(collapsibleOpen(view, 'autoSend 与白名单'), false)
+  assert.ok(tree.includes('开启 · dryRun · 最低 high · 白名单 1'))
+
+  await view.toggle({ type: 'Collapsible', label: '个人监听与草稿' })
+  const personalTree = dump(view)
+  assert.ok(personalTree.includes('2026-12-19 20:55'))
+  assert.ok(personalTree.includes('待发草稿'))
+  assert.ok(personalTree.includes('#a1b2'))
+  assert.ok(personalTree.includes('最近草稿 / 发送记录'))
+  assert.ok(personalTree.includes('抽检包和人工质检有什么区别'))
+
+  await view.toggle({ type: 'Collapsible', label: '事件消费者（receive / reaction）' })
+  assert.ok(dump(view).includes('im.message.reaction.created_v1'))
+
+  await view.toggle({ type: 'Collapsible', label: 'autoSend 与白名单' })
+  const autoTree = dump(view)
+  assert.ok(autoTree.includes('oc_allowed_chat'))
+  assert.ok(autoTree.includes('本小时已自动发 0 / 5'))
+  assert.ok(autoTree.includes('生产变更'))
+
+  await view.toggle({ type: 'Collapsible', label: '错误日志尾部' })
+  assert.ok(dump(view).includes('sweep error: timeout'))
+
+  await view.toggle({ type: 'Collapsible', label: '发送审计 (qa/audit.jsonl)' })
+  assert.ok(dump(view).includes('draft_created'))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

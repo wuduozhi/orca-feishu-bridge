@@ -3,6 +3,7 @@ import {
   DEFAULT_SETTINGS,
   PYTHON_COMMAND,
   buildChildEnv,
+  changedPersonalSettingKeys,
   childArgs,
   normalizeSettings,
   scriptPathFor
@@ -18,6 +19,22 @@ test('defaults are generic and manage the bridge by default', () => {
   assert.equal(DEFAULT_SETTINGS.orcaCliCommand, 'orca')
   assert.equal(DEFAULT_SETTINGS.homeDir, '')
   assert.equal(DEFAULT_SETTINGS.pathEnv, '')
+  assert.equal(DEFAULT_SETTINGS.personalWatchEnabled, false)
+  assert.equal(DEFAULT_SETTINGS.pollSeconds, 60)
+  assert.equal(DEFAULT_SETTINGS.watchP2P, true)
+  assert.equal(DEFAULT_SETTINGS.watchGroups, true)
+  assert.equal(DEFAULT_SETTINGS.maxChats, 20)
+  assert.equal(DEFAULT_SETTINGS.orcaQaCommand, '~/.local/bin/orca-qa')
+  assert.equal(DEFAULT_SETTINGS.autoSendEnabled, false)
+  assert.equal(DEFAULT_SETTINGS.autoSendDryRun, false)
+  assert.equal(DEFAULT_SETTINGS.autoSendMinConfidence, 'high')
+  assert.equal(DEFAULT_SETTINGS.autoSendAllowedChats, '')
+  assert.equal(DEFAULT_SETTINGS.autoSendDenyKeywords, '')
+  assert.equal(DEFAULT_SETTINGS.autoSendMaxPerHour, 5)
+  assert.equal(DEFAULT_SETTINGS.reactionEmojis, 'OK,THUMBSUP,DONE,CHECK_MARK,WHITE_HEAVY_CHECK_MARK')
+  assert.equal(DEFAULT_SETTINGS.draftStore, '')
+  assert.equal(DEFAULT_SETTINGS.stateDir, '')
+  assert.deepEqual(DEFAULT_SETTINGS.explicitKeys, [])
   assert.equal(PYTHON_COMMAND, '/usr/bin/python3')
   assert.equal(scriptPathFor(DEFAULT_SETTINGS.botHome), '')
   assert.equal(scriptPathFor('/tmp/bot'), '/tmp/bot/scripts/feishu_bridge.py')
@@ -97,4 +114,55 @@ test('buildChildEnv reflects overridden settings', () => {
   assert.equal(env.ORCA_CLI_COMMAND, '/bin/orca')
   assert.equal(env.HOME, '/home/tester')
   assert.equal(env.PATH, '/usr/bin')
+})
+
+test('personal settings are read from dotted manifest keys and only forwarded when explicit', () => {
+  const parsed = normalizeSettings({
+    'personalWatch.enabled': true,
+    'personalWatch.pollSeconds': 45,
+    'personalWatch.watchP2P': false,
+    'personalWatch.watchGroups': true,
+    'personalWatch.maxChats': 8,
+    orcaQaCommand: '/opt/qa',
+    'autoSend.enabled': true,
+    'autoSend.dryRun': true,
+    'autoSend.minConfidence': 'medium',
+    'autoSend.allowedChats': 'oc_a,oc_b',
+    'autoSend.denyKeywords': '删除,生产',
+    'autoSend.maxPerHour': 3,
+    reactionEmojis: 'OK,DONE',
+    draftStore: '/tmp/drafts.json',
+    stateDir: '/tmp/state'
+  })
+  assert.equal(parsed.personalWatchEnabled, true)
+  assert.equal(parsed.pollSeconds, 45)
+  assert.equal(parsed.watchP2P, false)
+  assert.equal(parsed.maxChats, 8)
+  assert.equal(parsed.orcaQaCommand, '/opt/qa')
+  assert.equal(parsed.autoSendEnabled, true)
+  assert.equal(parsed.autoSendDryRun, true)
+  assert.equal(parsed.autoSendMinConfidence, 'medium')
+  assert.equal(parsed.autoSendAllowedChats, 'oc_a,oc_b')
+  assert.equal(parsed.autoSendDenyKeywords, '删除,生产')
+  assert.equal(parsed.autoSendMaxPerHour, 3)
+  assert.equal(parsed.reactionEmojis, 'OK,DONE')
+  assert.equal(parsed.draftStore, '/tmp/drafts.json')
+  assert.equal(parsed.stateDir, '/tmp/state')
+
+  // Unset defaults: no personal env forwarding, so bridge-config.json can supply local defaults.
+  const unsetEnv = buildChildEnv(normalizeSettings({}))
+  assert.equal(unsetEnv.FEISHU_PERSONAL_WATCH_ENABLED, undefined)
+  assert.equal(unsetEnv.FEISHU_AUTO_SEND_ENABLED, undefined)
+
+  const explicit = normalizeSettings(
+    { 'personalWatch.enabled': true, 'autoSend.enabled': false },
+    ['personalWatch.enabled', 'autoSend.enabled', 'autoSend.minConfidence']
+  )
+  const env = buildChildEnv(explicit)
+  assert.equal(env.FEISHU_PERSONAL_WATCH_ENABLED, '1')
+  assert.equal(env.FEISHU_AUTO_SEND_ENABLED, '0')
+  assert.equal(env.FEISHU_AUTO_SEND_MIN_CONFIDENCE, 'high')
+
+  const next = normalizeSettings({ 'autoSend.enabled': true })
+  assert.deepEqual(changedPersonalSettingKeys(normalizeSettings({}), next), ['autoSend.enabled'])
 })

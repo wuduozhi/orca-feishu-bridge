@@ -25,7 +25,7 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import type { BridgeChatMessage, BridgeChatView, BridgeSettingSource, BridgeSnapshot } from './protocol'
+import type { BridgeChatMessage, BridgeChatView, BridgeDraftView, BridgeSettingSource, BridgeSnapshot } from './protocol'
 
 type KeyValueItem = { label: string; value: string | number | boolean | null; tone?: Tone; code?: boolean }
 
@@ -36,14 +36,19 @@ const busy = atom(false)
 const chatBusy = atom(false)
 const loading = atom(true)
 
-type SectionKey = 'runtime' | 'log' | 'sweep' | 'topics' | 'chat'
+type SectionKey = 'runtime' | 'log' | 'sweep' | 'topics' | 'chat' | 'consumers' | 'personal' | 'autoSend' | 'audit' | 'errors'
 const DEFAULT_SECTIONS: Record<SectionKey, boolean> = {
   runtime: true,
   // The log tail is the long section the owner wants folded by default; summary stays in the header.
   log: false,
   sweep: false,
   topics: false,
-  chat: true
+  chat: true,
+  consumers: false,
+  personal: false,
+  autoSend: false,
+  audit: false,
+  errors: false
 }
 const sectionsOpen = atom<Record<SectionKey, boolean>>({ ...DEFAULT_SECTIONS })
 
@@ -112,6 +117,43 @@ function chatSummary(chat: BridgeChatView): string {
   }
   const failed = chat.error ? ' · 刷新失败' : ''
   return `${chat.messages.length} 条 · 更新于 ${fmtClock(chat.fetchedAt)}${failed}`
+}
+
+function consumersSummary(snap: BridgeSnapshot): string {
+  const consumers = snap.personal.consumers
+  const online = consumers.filter((c) => c.online).length
+  return `${online}/${consumers.length} 在线 · ${consumers.map((c) => `${c.name} ${c.online ? '在线' : '离线'}`).join(' · ')}`
+}
+
+function personalSummary(snap: BridgeSnapshot): string {
+  const watch = snap.personal.watch
+  return `${watch.enabled ? '监听开启' : '监听关闭'} · 上次扫描 ${watch.lastScanAt ?? '—'} · 待发 ${snap.personal.drafts.pendingCount} · 已自动发 ${watch.autoSent}`
+}
+
+function autoSendSummary(snap: BridgeSnapshot): string {
+  const auto = snap.personal.autoSend
+  return `${auto.enabled ? '开启' : '关闭'}${auto.dryRun ? ' · dryRun' : ''} · 最低 ${auto.minConfidence} · 白名单 ${auto.allowedChats.length} · 本小时 ${auto.sentLastHour}/${auto.maxPerHour}`
+}
+
+function auditSummary(snap: BridgeSnapshot): string {
+  const audit = snap.personal.audit
+  if (audit.error) return `读取失败：${audit.error}`
+  if (!audit.exists) return '文件不存在'
+  return `${fmtBytes(audit.size)} · 更新于 ${fmtClock(audit.mtimeMs)}`
+}
+
+function errorsSummary(snap: BridgeSnapshot): string {
+  const errors = snap.personal.errors
+  if (errors.error) return `读取失败：${errors.error}`
+  if (!errors.exists) return '日志不存在'
+  const count = errors.tail ? errors.tail.split('\n').length : 0
+  return count > 0 ? `${count} 条错误` : '暂无错误'
+}
+
+function draftLine(draft: BridgeDraftView, showStatus: boolean): string {
+  const status = showStatus ? ` · ${draft.status}` : ''
+  const auto = draft.autoSent ? ' · autoSent' : draft.dryRun && draft.wouldAutoSend ? ' · dryRun(would)' : ''
+  return `#${draft.id}${status} · ${draft.source || draft.chatName || draft.chatType} · ${draft.sender || '—'} · ${draft.confidence}${draft.sensitive ? ' · sensitive' : ''}${auto}`
 }
 
 function sourceLabel(source: BridgeSettingSource): string {
@@ -479,6 +521,82 @@ export default function Panel() {
       ]
     : []
 
+  const watchItems: KeyValueItem[] = snap
+    ? [
+        {
+          label: '监听',
+          value: snap.personal.watch.enabled ? '开启' : '关闭（personalWatch.enabled=false）',
+          tone: snap.personal.watch.enabled ? 'success' : undefined
+        },
+        { label: '游标 (watermark)', value: snap.personal.watch.watermark ?? '尚未初始化' },
+        { label: '上次扫描', value: snap.personal.watch.lastScanMs !== null ? fmtTime(snap.personal.watch.lastScanMs) : '—' },
+        { label: '扫描会话数', value: snap.personal.watch.scannedChats },
+        { label: '新消息 / 跳过', value: `${snap.personal.watch.newMessages} / ${snap.personal.watch.skipped}` },
+        { label: '新建草稿 / 自动发', value: `${snap.personal.watch.draftsCreated} / ${snap.personal.watch.autoSent}` },
+        { label: '状态文件', value: snap.personal.watch.stateFile, code: true },
+        {
+          label: '心跳',
+          value: snap.personal.state.heartbeatMs !== null
+            ? `${fmtTime(snap.personal.state.heartbeatMs)}${snap.personal.state.stale ? '（已过期）' : ''}`
+            : '—',
+          tone: snap.personal.state.stale ? 'warning' : undefined
+        },
+        {
+          label: '配置',
+          value: `poll ${snap.settings.pollSeconds}s · p2p ${snap.settings.watchP2P ? '开' : '关'} · group ${snap.settings.watchGroups ? '开' : '关'} · maxChats ${snap.settings.maxChats} · qa ${snap.settings.orcaQaCommand}`
+        },
+        {
+          label: '最近错误',
+          value: snap.personal.watch.lastError ?? snap.personal.state.error ?? '无',
+          tone: snap.personal.watch.lastError || snap.personal.state.error ? 'danger' : undefined
+        }
+      ]
+    : []
+
+  const consumerItems: KeyValueItem[] = snap
+    ? snap.personal.consumers.map((consumer) => ({
+        label: consumer.name,
+        value:
+          `${consumer.online ? '在线' : '离线'} · ${consumer.eventKey}` +
+          (consumer.pid !== null ? ` · pid ${consumer.pid}` : '') +
+          (consumer.startedAt ? ` · 启动 ${consumer.startedAt}` : '') +
+          (consumer.lastError ? ` · ${consumer.lastError}` : ''),
+        tone: consumer.online ? 'success' : 'warning'
+      }))
+    : []
+
+  const autoSendItems: KeyValueItem[] = snap
+    ? [
+        {
+          label: 'autoSend',
+          value: `${snap.personal.autoSend.enabled ? '开启' : '关闭'}${snap.personal.autoSend.dryRun ? '（dryRun 观察模式）' : ''}`,
+          tone: snap.personal.autoSend.enabled ? 'success' : undefined
+        },
+        { label: '最低置信度', value: snap.personal.autoSend.minConfidence },
+        {
+          label: '白名单 allowedChats',
+          value: snap.personal.autoSend.allowedChats.length > 0
+            ? `${snap.personal.autoSend.allowedChats.length} 个：${snap.personal.autoSend.allowedChats.join('、')}`
+            : '空（不允许自动发送）',
+          tone: snap.personal.autoSend.allowedChats.length > 0 ? undefined : 'warning'
+        },
+        {
+          label: 'denyKeywords',
+          value: snap.personal.autoSend.denyKeywords.length > 0
+            ? snap.personal.autoSend.denyKeywords.join('、')
+            : '（无）'
+        },
+        {
+          label: '每小时额度',
+          value: `本小时已自动发 ${snap.personal.autoSend.sentLastHour} / ${snap.personal.autoSend.maxPerHour}，剩余 ${snap.personal.autoSend.remaining}`
+        },
+        {
+          label: '确认 reaction',
+          value: snap.settings.reactionEmojis
+        }
+      ]
+    : []
+
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
@@ -620,6 +738,143 @@ export default function Panel() {
                 <Text muted size="xs">
                   {snap.topics.path}
                 </Text>
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="事件消费者（receive / reaction）"
+              description={consumersSummary(snap)}
+              open={open.consumers}
+              onChange={(next) => setSection('consumers', next)}
+            >
+              <Stack gap="xs">
+                <KeyValue items={consumerItems} />
+                <Text muted size="xs">
+                  消费者由桥进程托管；reaction 用于草稿通知上的秒级确认。
+                </Text>
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="个人监听与草稿"
+              description={personalSummary(snap)}
+              open={open.personal}
+              onChange={(next) => setSection('personal', next)}
+            >
+              <Stack gap="sm">
+                <KeyValue items={watchItems} />
+                <Text muted size="xs">
+                  待发草稿 · {snap.personal.drafts.path}
+                </Text>
+                {snap.personal.drafts.error ? (
+                  <Text tone="danger" size="xs">
+                    读取草稿失败：{snap.personal.drafts.error}
+                  </Text>
+                ) : snap.personal.drafts.pending.length === 0 ? (
+                  <Text muted size="xs">
+                    没有待发草稿
+                  </Text>
+                ) : (
+                  <List label="待发草稿">
+                    {snap.personal.drafts.pending.map((draft) => (
+                      <ListItem
+                        key={`pending-${draft.id}`}
+                        title={draftLine(draft, false)}
+                        description={`${draft.question.slice(0, 80)}${draft.question.length > 80 ? '…' : ''}`}
+                      />
+                    ))}
+                  </List>
+                )}
+                {snap.personal.drafts.recent.length > 0 ? (
+                  <List label="最近草稿 / 发送记录">
+                    {snap.personal.drafts.recent.map((draft) => (
+                      <ListItem
+                        key={`recent-${draft.id}`}
+                        title={draftLine(draft, true)}
+                        description={
+                          `→ ${draft.sender}${draft.sentAt ? ` · 发送于 ${draft.sentAt}` : ''}` +
+                          (draft.decisionReasons.length > 0 ? ` · 未自动发：${draft.decisionReasons.join('；')}` : '')
+                        }
+                      />
+                    ))}
+                  </List>
+                ) : null}
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="autoSend 与白名单"
+              description={autoSendSummary(snap)}
+              open={open.autoSend}
+              onChange={(next) => setSection('autoSend', next)}
+            >
+              <Stack gap="xs">
+                <KeyValue items={autoSendItems} />
+                <Text muted size="xs">
+                  autoSend 规则由桥内判定：需 confidence ≥ 最低置信、uncertain/sensitive=false、evidence 非空、来源在白名单、未命中拒绝词、无不确定措辞、未重复且未超每小时上限；dryRun 只记录不发送。
+                </Text>
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="发送审计 (qa/audit.jsonl)"
+              description={auditSummary(snap)}
+              open={open.audit}
+              onChange={(next) => setSection('audit', next)}
+            >
+              <Stack gap="xs">
+                <Text muted size="xs">
+                  {snap.personal.audit.path}
+                </Text>
+                {snap.personal.audit.error ? (
+                  <Text tone="danger" size="xs">
+                    读取审计失败：{snap.personal.audit.error}
+                  </Text>
+                ) : (
+                  <CodeView
+                    code={snap.personal.audit.tail || '（暂无审计记录）'}
+                    language="text"
+                    lineNumbers={false}
+                    wrap
+                    maxHeight="md"
+                  />
+                )}
+              </Stack>
+            </Collapsible>
+          </Card>
+
+          <Card>
+            <Collapsible
+              title="错误日志尾部"
+              description={errorsSummary(snap)}
+              open={open.errors}
+              onChange={(next) => setSection('errors', next)}
+            >
+              <Stack gap="xs">
+                <Text muted size="xs">
+                  {snap.personal.errors.path}
+                </Text>
+                {snap.personal.errors.error ? (
+                  <Text tone="danger" size="xs">
+                    读取错误日志失败：{snap.personal.errors.error}
+                  </Text>
+                ) : (
+                  <CodeView
+                    code={snap.personal.errors.tail || '（暂无错误）'}
+                    language="text"
+                    lineNumbers={false}
+                    wrap
+                    maxHeight="md"
+                  />
+                )}
               </Stack>
             </Collapsible>
           </Card>
