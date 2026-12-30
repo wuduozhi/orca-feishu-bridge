@@ -326,6 +326,7 @@ export function normalizeDraftView(raw: unknown): BridgeDraftView {
     evidence: asStringArray(doc.evidence),
     uncertain: asBoolean(doc.uncertain),
     sensitive: asBoolean(doc.sensitive),
+    external: asBoolean(doc.external),
     autoSent: asBoolean(doc.auto_sent),
     wouldAutoSend: asBoolean(doc.would_auto_send),
     dryRun: asBoolean(doc.auto_send_dry_run),

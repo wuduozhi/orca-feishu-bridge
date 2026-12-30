@@ -456,3 +456,43 @@ test('shows personal watch, consumers, drafts, autoSend, audit and error log sec
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('marks external drafts in the personal draft list', async () => {
+  const base = makeSnapshot({ state: 'running', manageBridge: true, pid: 12345 })
+  const externalDraft = {
+    ...base.personal.drafts.pending[0],
+    id: 'e1e1',
+    external: true,
+    status: 'manual',
+    chatType: 'group',
+    chatName: '小智的课题',
+    source: '群：小智的课题'
+  }
+  const host = mockHost({
+    requests: {
+      'bridge.status': () =>
+        makeSnapshot({
+          state: 'running',
+          manageBridge: true,
+          pid: 12345,
+          personal: {
+            ...base.personal,
+            drafts: {
+              ...base.personal.drafts,
+              pendingCount: 1,
+              pending: [externalDraft],
+              recent: [externalDraft]
+            }
+          }
+        })
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.toggle({ type: 'Collapsible', label: '个人监听与草稿' })
+  const tree = dump(view)
+  assert.ok(tree.includes('#e1e1'))
+  assert.ok(tree.includes('external'))
+  assert.ok(tree.includes('小智的课题'))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

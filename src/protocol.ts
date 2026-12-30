@@ -224,6 +224,8 @@ export interface BridgeDraftView {
   evidence: string[]
   uncertain: boolean
   sensitive: boolean
+  /** Source chat is external (Feishu forbids replying as the owner; manual copy only). */
+  external: boolean
   autoSent: boolean
   wouldAutoSend: boolean
   dryRun: boolean

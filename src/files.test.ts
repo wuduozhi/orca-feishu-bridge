@@ -232,7 +232,7 @@ test('readPersonal reads state, consumers, drafts, audit and error log tail', as
             id: 'a1b2', chat_type: 'p2p', chat_id: 'oc_a', chat_name: '同事', sender: '同事',
             question: '问题1？', answer: '答1', status: 'pending', created_at: '2026-12-30T09:50:00',
             confidence: 'high', evidence: ['doc.md'], uncertain: false, sensitive: false,
-            auto_sent: false, would_auto_send: true, notify_message_id: 'om_n1'
+            external: true, auto_sent: false, would_auto_send: true, notify_message_id: 'om_n1'
           },
           {
             id: 'c3d4', chat_type: 'group', chat_id: 'oc_g', chat_name: '群', sender: '成员',
@@ -271,6 +271,7 @@ test('readPersonal reads state, consumers, drafts, audit and error log tail', as
     assert.equal(view.drafts.pendingCount, 1)
     assert.equal(view.drafts.total, 2)
     assert.equal(view.drafts.pending[0].id, 'a1b2')
+    assert.equal(view.drafts.pending[0].external, true)
     assert.equal(view.drafts.recent[0].status, 'pending')
     assert.equal(view.drafts.recent[1].autoSent, true)
     assert.equal(view.autoSend.enabled, true)

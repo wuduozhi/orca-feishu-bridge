@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "飞书桥",
-  "version": "0.6.2",
-  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令与内置 orca_qa.py（不依赖 ~/.local/bin 或外部脚本）；设置自动检测，无个人默认值。",
+  "version": "0.6.3",
+  "description": "用 Orca 插件监管本地飞书桥（feishu_bridge.py）：子进程守护、冲突保护、可折叠面板（日志/补漏/主题/聊天记录与图片、个人消息监听、草稿、autoSend、消费者状态、错误日志）、状态栏与命令；桥内置 reaction 秒级确认、个人私聊/群@ 监听、草稿与 autoSend 规则、飞书 bot 指令与内置 orca_qa.py；外部群/外部会话只出草稿并提示手动复制（不冒充主人发消息）；设置自动检测，无个人默认值。",
   "author": {
     "name": "wdz"
   },

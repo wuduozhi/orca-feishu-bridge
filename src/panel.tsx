@@ -153,7 +153,8 @@ function errorsSummary(snap: BridgeSnapshot): string {
 function draftLine(draft: BridgeDraftView, showStatus: boolean): string {
   const status = showStatus ? ` · ${draft.status}` : ''
   const auto = draft.autoSent ? ' · autoSent' : draft.dryRun && draft.wouldAutoSend ? ' · dryRun(would)' : ''
-  return `#${draft.id}${status} · ${draft.source || draft.chatName || draft.chatType} · ${draft.sender || '—'} · ${draft.confidence}${draft.sensitive ? ' · sensitive' : ''}${auto}`
+  const ext = draft.external ? ' · external' : ''
+  return `#${draft.id}${status}${ext} · ${draft.source || draft.chatName || draft.chatType} · ${draft.sender || '—'} · ${draft.confidence}${draft.sensitive ? ' · sensitive' : ''}${auto}`
 }
 
 function sourceLabel(source: BridgeSettingSource): string {

@@ -244,6 +244,15 @@ class AutoSendEvaluationTests(BaseCase):
             self.assertFalse(decision["auto_send"], expected)
             self.assertTrue(any(expected in reason for reason in decision["reasons"]), decision["reasons"])
 
+    def test_external_chat_never_autosends(self):
+        cfg = self._cfg()
+        draft = self._draft(external=True)
+        decision = fp.evaluate_auto_send(cfg, draft, [draft])
+        self.assertFalse(decision["eligible"])
+        self.assertFalse(decision["would_auto_send"])
+        self.assertFalse(decision["auto_send"])
+        self.assertIn("external_chat", decision["reasons"])
+
     def test_empty_allowed_chats_blocks(self):
         cfg = self.make_config(env={"FEISHU_AUTO_SEND_ENABLED": "1"})
         draft = self._draft()
@@ -338,6 +347,102 @@ class DraftAndReactionTests(BaseCase):
         self.assertEqual(events[-1]["event"], "sent")
         self.assertIn("confidence", events[-1])
         self.assertIn("evidence", events[-1])
+
+    def _seed_external(self, cfg, notify="om_notify_ext", legacy=False):
+        store = fp.DraftStore(cfg["draft_store"])
+        draft = {
+            "id": "e1e1", "chat_type": "group", "chat_id": "oc_ext_group", "chat_name": "小智的课题",
+            "sender": "吴多智/吴小智", "sender_id": "ou_96a40f816ad3807bfa10e17f260134d7",
+            "message_id": "om_src_ext", "question": "@吴多智 teleops系统架构",
+            "answer": "teleops 系统架构说明……", "source": "群：小智的课题", "status": "pending",
+            "created_at": fp.now_iso(), "confidence": "high", "evidence": ["docs/overview.md"],
+            "uncertain": False, "sensitive": False, "auto_sent": False,
+            "notify_message_id": notify,
+        }
+        if not legacy:
+            draft["external"] = True
+        with store.locked() as doc:
+            doc["drafts"].append(draft)
+            store.save(doc)
+        return store
+
+    def test_external_reaction_does_not_call_user_send_and_replies_manual_copy(self):
+        cfg = self.make_config()
+        store = self._seed_external(cfg)
+        audit = fp.AuditLog(cfg["audit_log"])
+        evt = {"event": {"message_id": "om_notify_ext", "reaction_type": {"emoji_type": "THUMBSUP"},
+                         "user_id": {"open_id": "ou_owner"}, "operator_type": "user"}}
+        result = fp.handle_reaction_event(cfg, store, audit, evt)
+        self.assertEqual(result["action"], "blocked")
+        self.assertEqual(result["reason"], "external_chat")
+        draft = store.snapshot()["drafts"][0]
+        self.assertEqual(draft["status"], "manual")
+        self.assertEqual(draft["blocked_reason"], "external_chat")
+        self.assertFalse(draft.get("auto_sent"))
+        calls = self.lark_calls()
+        self.assertEqual([c for c in calls if c["args"][1] == "+messages-reply"], [])
+        sends = [c for c in calls if c["args"][1] == "+messages-send"]
+        self.assertEqual(len(sends), 1)
+        receipt = self._last_markdown(sends[-1])
+        self.assertIn("这是外部群/外部会话，飞书不允许应用以你的身份发消息，请手动复制草稿回复", receipt)
+        self.assertIn("teleops 系统架构说明", receipt)
+        with open(cfg["audit_log"], encoding="utf-8") as f:
+            events = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual(events[-1]["event"], "external_blocked")
+        self.assertTrue(events[-1]["external"])
+
+        # Clicking again (draft is now manual) still yields the manual-copy receipt, never user send.
+        again = fp.handle_reaction_event(cfg, store, audit, evt)
+        self.assertEqual(again["action"], "blocked")
+        self.assertEqual([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"], [])
+
+    def test_external_send_commands_reply_manual_copy_not_user_send(self):
+        cfg = self.make_config()
+        store = self._seed_external(cfg)
+        audit = fp.AuditLog(cfg["audit_log"])
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "发 e1e1", "oc_owner_chat", "om_x1"))
+        reply = self._last_markdown(self.lark_calls()[-1])
+        self.assertIn("这是外部群/外部会话，飞书不允许应用以你的身份发消息，请手动复制草稿回复", reply)
+        self.assertIn("teleops 系统架构说明", reply)
+        self.assertEqual(store.snapshot()["drafts"][0]["status"], "manual")
+        self.assertEqual([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"], [])
+
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "回复", "oc_owner_chat", "om_x2"))
+        reply = self._last_markdown(self.lark_calls()[-1])
+        self.assertIn("请手动复制草稿回复", reply)
+        self.assertEqual([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"], [])
+
+        # External draft cannot be trusted into autoSend whitelist.
+        self.assertTrue(fp.handle_bot_command(cfg, store, audit, "信任 e1e1", "oc_owner_chat", "om_x3"))
+        self.assertIn("不能加入自动发送白名单", self._last_markdown(self.lark_calls()[-1]))
+        self.assertEqual(cfg["auto_send"]["allowed_chats"], [])
+
+    def test_legacy_external_draft_looks_up_chat_list_and_blocks(self):
+        cfg = self.make_config()
+        store = self._seed_external(cfg, notify="om_notify_legacy", legacy=True)
+        audit = fp.AuditLog(cfg["audit_log"])
+        self.write_response("CHATLIST", {
+            "ok": True,
+            "data": {"chats": [{"chat_id": "oc_ext_group", "chat_mode": "group", "name": "小智的课题", "external": True}]},
+        })
+        evt = {"event": {"message_id": "om_notify_legacy", "reaction_type": {"emoji_type": "OK"},
+                         "user_id": {"open_id": "ou_owner"}, "operator_type": "user"}}
+        result = fp.handle_reaction_event(cfg, store, audit, evt)
+        self.assertEqual(result["action"], "blocked")
+        draft = store.snapshot()["drafts"][0]
+        self.assertTrue(draft["external"])
+        self.assertEqual(draft["status"], "manual")
+        self.assertEqual([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"], [])
+
+    def test_non_external_reaction_still_sends(self):
+        cfg = self.make_config()
+        store = self._seed_pending(cfg)
+        audit = fp.AuditLog(cfg["audit_log"])
+        evt = {"event": {"message_id": "om_notify_1", "reaction_type": {"emoji_type": "THUMBSUP"},
+                         "user_id": {"open_id": "ou_owner"}, "operator_type": "user"}}
+        result = fp.handle_reaction_event(cfg, store, audit, evt)
+        self.assertEqual(result["action"], "sent")
+        self.assertEqual(len([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"]), 1)
 
     def test_bot_commands_list_show_cancel_and_send(self):
         cfg = self.make_config()
@@ -716,6 +821,43 @@ class WatchProcessingTests(BaseCase):
         self.assertEqual(state.data["personalWatch"]["lastSkip"]["detail"], "group_no_system_keyword")
         self.assertEqual(store.snapshot()["drafts"], [])
 
+    def test_external_group_draft_never_autosends_and_notification_marks_external(self):
+        payload = {
+            "ok": True, "answer": "teleops 系统架构由服务端与管理端等组成。",
+            "confidence": "high", "confidence_reason": "有文档依据",
+            "evidence": ["docs/overview.md"], "uncertain": False, "sensitive": False, "relevant": True,
+        }
+        qa = self._qa_script(payload)
+        cfg = self.make_config(env={
+            "FEISHU_ORCA_QA_COMMAND": qa,
+            "FEISHU_AUTO_SEND_ENABLED": "1",
+            "FEISHU_AUTO_SEND_DRY_RUN": "0",
+            "FEISHU_AUTO_SEND_ALLOWED_CHATS": "oc_group",
+        })
+        store = fp.DraftStore(cfg["draft_store"])
+        state = fp.StateStore(cfg["state_file"])
+        audit = fp.AuditLog(cfg["audit_log"])
+        msg = self._group_msg()
+        msg["external"] = True
+        outcome = fp.process_new_message(cfg, store, state, audit, msg)
+        self.assertEqual(outcome["action"], "notified")
+        self.assertTrue(outcome["external"])
+        draft = store.snapshot()["drafts"][0]
+        self.assertTrue(draft["external"])
+        self.assertFalse(draft["would_auto_send"])
+        self.assertIn("external_chat", draft["decision_reasons"])
+        sends = [c for c in self.lark_calls() if c["args"][1] == "+messages-send"]
+        self.assertEqual(len(sends), 1)
+        notice = self._last_markdown(sends[-1])
+        self.assertIn("（外部）", notice)
+        self.assertIn("外部群/外部会话", notice)
+        self.assertIn("external_chat", notice)
+        self.assertEqual([c for c in self.lark_calls() if c["args"][1] == "+messages-reply"], [])
+        with open(cfg["audit_log"], encoding="utf-8") as f:
+            entries = [json.loads(line) for line in f if line.strip()]
+        self.assertTrue(entries[0]["external"])
+        self.assertFalse(entries[0]["auto_sent"])
+
     def test_built_in_orca_qa_runs_without_external_orca_qa_on_path(self):
         orca = os.path.join(self.bin_dir, "fake-orca")
         structured = {
@@ -900,6 +1042,37 @@ class ScanTests(BaseCase):
         self.assertTrue(fp.is_group_system_candidate(found[0]["content"], cfg["personal_watch"]["system_keywords"]))
         # Private chats still require both keyword and question marker.
         self.assertFalse(fp.is_system_question_candidate(found[0]["content"], cfg["personal_watch"]["system_keywords"]))
+
+
+    def test_scan_records_chat_external_flag(self):
+        chatlist = {
+            "ok": True,
+            "data": {"chats": [
+                {"chat_id": "oc_ext", "chat_mode": "group", "chat_status": "normal", "name": "外部群", "external": True},
+                {"chat_id": "oc_int", "chat_mode": "group", "chat_status": "normal", "name": "内部群", "external": False},
+            ]},
+        }
+        self.write_response("CHATLIST", chatlist)
+        by_chat = {
+            "oc_ext": [{"message_id": "om_e1", "create_time": "2026-12-30 10:01",
+                        "content": json.dumps({"text": "@_user_1 teleops系统架构"}, ensure_ascii=False),
+                        "msg_type": "text", "mentions": [{"id": "ou_owner", "key": "@_user_1"}],
+                        "sender": {"sender_type": "user", "id": "ou_other", "name": "同事"}}],
+            "oc_int": [{"message_id": "om_i1", "create_time": "2026-12-30 10:01",
+                        "content": json.dumps({"text": "@_user_1 接口报错"}, ensure_ascii=False),
+                        "msg_type": "text", "mentions": [{"id": "ou_owner", "key": "@_user_1"}],
+                        "sender": {"sender_type": "user", "id": "ou_peer", "name": "同事2"}}],
+        }
+        for cid, msgs in by_chat.items():
+            path = os.path.join(self.root, cid + ".json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"ok": True, "data": {"messages": msgs}}, f, ensure_ascii=False)
+            os.environ["LARK_MESSAGES_RESPONSE_" + cid] = path
+        cfg = self.make_config()
+        found, _ = fp.scan_messages(cfg, "2026-12-30 10:00", set())
+        by_id = {m["message_id"]: m for m in found}
+        self.assertTrue(by_id["om_e1"]["external"])
+        self.assertFalse(by_id["om_i1"]["external"])
 
 
 class OrcaQaParsingTests(unittest.TestCase):

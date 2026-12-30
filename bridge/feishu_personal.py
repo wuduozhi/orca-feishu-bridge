@@ -772,15 +772,67 @@ def audit_fields(draft):
         "uncertain": bool(draft.get("uncertain")),
         "sensitive": bool(draft.get("sensitive")),
         "auto_sent": bool(draft.get("auto_sent")),
+        "external": bool(draft.get("external")),
         "status": draft.get("status"),
         "sent_at": draft.get("sent_at"),
         "notify_message_id": draft.get("notify_message_id"),
     }
 
 
+def lookup_chat_external(cfg, chat_id, chat_type=""):
+    """Resolve a chat's `external` flag from lark-cli chat-list (for legacy drafts without it)."""
+    if not chat_id:
+        return None
+    kinds = ["group"] if chat_type == "group" else ["p2p"] if chat_type == "p2p" else ["p2p", "group"]
+    for kind in kinds:
+        try:
+            doc = _lark_json([
+                "im", "+chat-list", "--as", "user", f"--types={kind}",
+                "--page-size", "100", "--sort", "active_time", "--json",
+            ], timeout=30)
+        except Exception:
+            continue
+        for chat in ((doc.get("data") or {}).get("chats") or []):
+            if str(chat.get("chat_id") or "") == str(chat_id):
+                return parse_bool(chat.get("external"), False)
+    return None
+
+
+def format_external_block_receipt(draft):
+    draft = draft if isinstance(draft, dict) else {}
+    if draft.get("chat_type") == "group":
+        label = f"外部群「{draft.get('chat_name') or draft.get('chat_id') or '未知群'}」"
+    else:
+        label = f"外部会话「{draft.get('sender') or draft.get('chat_name') or draft.get('chat_id') or '未知会话'}」"
+    lines = [
+        f"⚠️ 草稿 #{draft.get('id')} 来自{label}：这是外部群/外部会话，飞书不允许应用以你的身份发消息，请手动复制草稿回复。",
+        f"问题：{draft.get('question')}",
+        "请手动复制以下内容回复：",
+        str(draft.get("answer") or "").strip(),
+    ]
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # shared send (reaction / command / autoSend)
 # ---------------------------------------------------------------------------
+def _external_block_result(cfg, store, doc, draft, audit, trigger):
+    draft["external"] = True
+    draft["blocked_reason"] = "external_chat"
+    if draft.get("status") == "pending":
+        draft["status"] = "manual"
+        draft["manual_at"] = now_iso()
+    store.save(doc)
+    audit.append({
+        "event": "external_blocked", "trigger": trigger, "auto_sent": False,
+        "blocked_reason": "external_chat", **audit_fields(draft),
+    })
+    return {
+        "ok": False, "blocked": True, "external": True, "error": "external_chat",
+        "id": draft.get("id"), "draft": json.loads(json.dumps(draft, ensure_ascii=False)),
+    }
+
+
 def send_draft(cfg, store, draft_id=None, trigger="manual", auto_send=False):
     """Reply to the original message as the owner. Idempotent: sent drafts never resend."""
     audit = AuditLog(cfg["audit_log"])
@@ -793,6 +845,15 @@ def send_draft(cfg, store, draft_id=None, trigger="manual", auto_send=False):
         else:
             draft = latest_pending(drafts)
             if draft is None:
+                # Keep manual (external) drafts actionable for "回复/发" so the owner still
+                # gets the manual-copy receipt instead of a bare "no pending".
+                manuals = [
+                    d for d in drafts
+                    if isinstance(d, dict) and d.get("status") == "manual"
+                ]
+                manuals.sort(key=lambda d: str(d.get("created_at") or ""))
+                draft = manuals[-1] if manuals else None
+            if draft is None:
                 return {"ok": False, "error": "no_pending"}
         if draft.get("status") == "sent":
             return {
@@ -802,6 +863,16 @@ def send_draft(cfg, store, draft_id=None, trigger="manual", auto_send=False):
             }
         if draft.get("status") == "cancelled":
             return {"ok": False, "error": "cancelled", "id": draft.get("id")}
+        # External chats cannot be replied to as the owner (Feishu 230027 user_unauthorized).
+        if draft.get("external") is None:
+            resolved = lookup_chat_external(cfg, draft.get("chat_id"), draft.get("chat_type"))
+            if resolved is not None:
+                draft["external"] = resolved
+        external = parse_bool(draft.get("external"), False)
+        if external:
+            if draft.get("status") not in ("pending", "manual"):
+                return {"ok": False, "error": f"status={draft.get('status')}", "id": draft.get("id")}
+            return _external_block_result(cfg, store, doc, draft, audit, trigger)
         if draft.get("status") != "pending":
             return {"ok": False, "error": f"status={draft.get('status')}", "id": draft.get("id")}
         answer = str(draft.get("answer") or "").strip()
@@ -809,6 +880,9 @@ def send_draft(cfg, store, draft_id=None, trigger="manual", auto_send=False):
             return {"ok": False, "error": "empty_answer", "id": draft.get("id")}
         result = send_user_reply(str(draft.get("message_id") or ""), answer, f"dm-draft-{draft.get('id')}")
         if not result.get("ok"):
+            err_text = str(result.get("error") or "")
+            if "230027" in err_text or "user_unauthorized" in err_text.lower():
+                return _external_block_result(cfg, store, doc, draft, audit, trigger)
             audit.append({
                 "event": "send_failed", "trigger": trigger, "error": result.get("error"),
                 "auto_sent": False, **audit_fields(draft),
@@ -879,6 +953,8 @@ def normalize_text(value):
 def evaluate_auto_send(cfg, draft, drafts, now=None):
     policy = cfg["auto_send"]
     reasons = []
+    if parse_bool(draft.get("external"), False):
+        reasons.append("external_chat")
     if not policy["enabled"]:
         reasons.append("autoSend disabled")
     confidence = str(draft.get("confidence") or "low").lower()
@@ -1222,6 +1298,7 @@ def scan_messages(cfg, watermark, seen):
                 "chat_type": kind,
                 "chat_id": chat_id,
                 "chat_name": chat.get("name") or "",
+                "external": parse_bool(chat.get("external"), False),
                 "sender": sender.get("name") or "",
                 "sender_id": sender.get("id") or "",
                 "create_time": create_time,
@@ -1266,6 +1343,7 @@ def build_draft_from_qa(cfg, msg, qa_result):
         "chat_type": msg.get("chat_type") or "p2p",
         "chat_id": msg.get("chat_id") or "",
         "chat_name": msg.get("chat_name") or "",
+        "external": parse_bool(msg.get("external"), False),
         "sender": msg.get("sender") or "",
         "sender_id": msg.get("sender_id") or "",
         "message_id": msg.get("message_id") or "",
@@ -1290,14 +1368,20 @@ def build_draft_from_qa(cfg, msg, qa_result):
 
 
 def format_draft_notification(draft, decision=None):
+    external = parse_bool(draft.get("external"), False)
     lines = [
         f"📩 系统问题草稿 #{draft.get('id')}",
-        f"来源：{draft.get('source') or ('群：' + draft.get('chat_name', '') if draft.get('chat_type') == 'group' else '私聊')}",
+        f"来源：{draft.get('source') or ('群：' + draft.get('chat_name', '') if draft.get('chat_type') == 'group' else '私聊')}"
+        + ("（外部）" if external else ""),
         f"来自：{draft.get('sender')}（{draft.get('create_time') or draft.get('created_at')}）",
+    ]
+    if external:
+        lines.append("⚠️ 外部群/外部会话：飞书不允许应用以你的身份发消息，只能手动复制草稿回复。")
+    lines.extend([
         f"问题：{draft.get('question')}",
         "建议回复：",
         str(draft.get("answer") or ""),
-    ]
+    ])
     if draft.get("evidence"):
         lines.append("依据：" + "；".join(draft.get("evidence") or []))
     lines.append(
@@ -1310,8 +1394,11 @@ def format_draft_notification(draft, decision=None):
         elif decision.get("reasons"):
             lines.append("autoSend：未自动发送（" + "；".join(decision.get("reasons") or [])[:300] + "）")
     lines.append("")
-    lines.append("👉 给这条消息点 👍 / ✅ reaction，我就以你的身份发给对方；也可以回复「回复」或「发 <id>」；「取消 <id>」作废。")
-    lines.append(f"回复「信任 {draft.get('id')}」以后这个会话可自动发高置信答案。")
+    if external:
+        lines.append("👉 点 👍 / reaction 或回复「回复」「发 <id>」不会以你的身份发送，会提示你手动复制草稿回复；「取消 <id>」作废。")
+    else:
+        lines.append("👉 给这条消息点 👍 / ✅ reaction，我就以你的身份发给对方；也可以回复「回复」或「发 <id>」；「取消 <id>」作废。")
+        lines.append(f"回复「信任 {draft.get('id')}」以后这个会话可自动发高置信答案。")
     return "\n".join(lines)
 
 
@@ -1411,7 +1498,7 @@ def process_new_message(cfg, store, state, audit, msg, log=None):
                 cfg.get("owner_chat_id"), receipt,
                 idempotency_key=f"feishu-autosend-receipt-{draft_data.get('id')}",
             )
-            return {"action": "auto_sent", "id": draft_data.get("id")}
+            return {"action": "auto_sent", "id": draft_data.get("id"), "external": bool(draft_data.get("external"))}
         decision["reasons"] = decision["reasons"] + [f"auto send failed: {result.get('error')}"]
         decision["would_auto_send"] = False
         decision["auto_send"] = False
@@ -1430,7 +1517,10 @@ def process_new_message(cfg, store, state, audit, msg, log=None):
         "reasons": decision["reasons"],
         **audit_fields(draft_data),
     })
-    return {"action": "notified", "id": draft_data.get("id"), "notify_ok": bool(notify.get("ok"))}
+    return {
+        "action": "notified", "id": draft_data.get("id"), "notify_ok": bool(notify.get("ok")),
+        "external": bool(draft_data.get("external")),
+    }
 
 
 def st(state, key):
@@ -1481,14 +1571,28 @@ def handle_reaction_event(cfg, store, audit, evt, log=None):
     snapshot = store.snapshot()
     target = None
     for draft in snapshot.get("drafts", []):
-        if isinstance(draft, dict) and draft.get("status") == "pending" and draft.get("notify_message_id") == fields["message_id"]:
-            target = draft
-            break
+        if not isinstance(draft, dict):
+            continue
+        if draft.get("notify_message_id") != fields["message_id"]:
+            continue
+        if draft.get("status") not in ("pending", "manual"):
+            continue
+        target = draft
+        break
     if target is None:
         return {"action": "ignored", "reason": "no pending draft for message"}
     result = send_draft(cfg, store, target.get("id"), trigger="reaction", auto_send=False)
     if result.get("already"):
         return {"action": "ignored", "reason": "already sent", "id": target.get("id")}
+    if result.get("blocked"):
+        receipt = format_external_block_receipt(result.get("draft") or target)
+        send_bot_markdown(
+            cfg.get("owner_chat_id"), receipt,
+            idempotency_key=f"feishu-external-receipt-{target.get('id')}-{int(time.time())}",
+        )
+        if log:
+            log(f"reaction blocked external draft={target.get('id')} chat={target.get('chat_id')}")
+        return {"action": "blocked", "id": target.get("id"), "reason": "external_chat"}
     if result.get("ok"):
         receipt = f"✅ 收到你的 reaction，已用你的身份回复 {result.get('to', '')}（{result.get('chat', '')}，草稿 #{result.get('id')}）。"
         send_bot_markdown(cfg.get("owner_chat_id"), receipt,
@@ -1547,7 +1651,8 @@ def _reply_command(cfg, chat_id, text, message_id):
 def _draft_brief(draft):
     kind = "群" if draft.get("chat_type") == "group" else "私聊"
     name = draft.get("chat_name") or draft.get("chat_id") or ""
-    return f"#{draft.get('id')} | {kind} | {name} | {draft.get('sender')} | {str(draft.get('question') or '')[:60]}"
+    ext = " · 外部" if parse_bool(draft.get("external"), False) else ""
+    return f"#{draft.get('id')} | {kind}{ext} | {name} | {draft.get('sender')} | {str(draft.get('question') or '')[:60]}"
 
 
 def draft_chat_label(draft):
@@ -1629,7 +1734,12 @@ def handle_bot_command(cfg, store, audit, text, chat_id, message_id, state=None)
             reply = f"没有草稿 #{arg}，可回复「草稿」查看待发草稿。"
         else:
             target_chat = str(draft.get("chat_id") or "").strip()
-            if not target_chat:
+            if parse_bool(draft.get("external"), False):
+                reply = (
+                    f"草稿 #{arg} 来自外部群/外部会话「{draft.get('chat_name') or draft.get('sender') or target_chat}」"
+                    "：飞书不允许应用以你的身份发消息，不能加入自动发送白名单，只能手动复制草稿回复。"
+                )
+            elif not target_chat:
                 reply = f"草稿 #{arg} 没有会话 chat_id，无法加入白名单。"
             else:
                 policy = cfg["auto_send"]
@@ -1750,7 +1860,8 @@ def handle_bot_command(cfg, store, audit, text, chat_id, message_id, state=None)
         else:
             lines = [
                 f"草稿 #{draft.get('id')}（{draft.get('status')}）",
-                f"来源：{draft.get('source') or draft.get('chat_name')}",
+                f"来源：{draft.get('source') or draft.get('chat_name')}"
+                + ("（外部）" if parse_bool(draft.get("external"), False) else ""),
                 f"来自：{draft.get('sender')}",
                 f"问题：{draft.get('question')}",
                 "建议回复：",
@@ -1787,6 +1898,8 @@ def handle_bot_command(cfg, store, audit, text, chat_id, message_id, state=None)
                 remaining = int(result.get("remaining_pending") or 0)
                 if remaining > 0:
                     reply += f"\n还有 {remaining} 条待发，回复「草稿」查看。"
+        elif result.get("blocked"):
+            reply = format_external_block_receipt(result.get("draft"))
         elif result.get("error") == "not_found":
             reply = f"没有草稿 #{arg}"
         elif result.get("error") == "cancelled":
@@ -1807,6 +1920,8 @@ def handle_bot_command(cfg, store, audit, text, chat_id, message_id, state=None)
                     pending = pending_drafts(store.snapshot().get("drafts", []))
                     ids = ", ".join(f"#{d.get('id')}" for d in pending)
                     reply += f"\n还有 {remaining} 条待发：{ids}。可回复「发 <id>」指定，或「草稿」查看。"
+        elif result.get("blocked"):
+            reply = format_external_block_receipt(result.get("draft"))
         elif result.get("error") == "no_pending":
             reply = "没有待发草稿"
         else:
@@ -1862,7 +1977,10 @@ def watch_once(cfg, store, state, audit, log=None):
             if outcome.get("action") in ("notified", "auto_sent"):
                 handled += 1
                 if log:
-                    log(f"personal watch {outcome.get('action')} draft={outcome.get('id')} msg={message_id}")
+                    log(
+                        f"personal watch {outcome.get('action')} draft={outcome.get('id')} "
+                        f"msg={message_id} external={int(bool(outcome.get('external')))}"
+                    )
         except Exception as exc:
             state.record_error(f"personal watch message {message_id}: {exc}")
             if log:
